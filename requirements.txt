@@ -1,0 +1,14 @@
+qiskit>=2.0,<3
+qiskit-aer
+qiskit-ibm-runtime
+numpy
+scipy
+pandas
+requests
+networkx
+osmnx
+folium
+streamlit
+matplotlib
+pylatexenc
+pytest
