@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <link rel="stylesheet" href="__LEAFLET_CSS__">
+  <script src="__LEAFLET_JS__"></script>
+  <style>
+__PAGE_CSS__
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div id="map"></div>
+    <div class="side">
+      <h2 id="title"></h2>
+      <p class="how" id="how"></p>
+      <div id="cap" aria-live="polite"></div>
+      <dl id="stats"></dl>
+      <div id="bars"></div>
+      <div id="legend"></div>
+      <div class="ctrl" id="ctrl">
+        <div class="row">
+          <input id="slider" type="range" min="0" value="0" aria-label="Frame">
+          <span id="count" class="num"></span>
+        </div>
+        <div class="row">
+          <button id="prev" aria-label="Previous step">&#9198;</button>
+          <button id="play">&#9654; Play</button>
+          <button id="next" aria-label="Next step">&#9197;</button>
+          <select id="speed" aria-label="Seconds per frame">
+            <option value="250">0.25 s</option>
+            <option value="500" selected>0.5 s</option>
+            <option value="1000">1 s</option>
+          </select>
+        </div>
+      </div>
+    </div>
+  </div>
+  <script>
+__PAGE_JS__
+  </script>
+</body>
+</html>
