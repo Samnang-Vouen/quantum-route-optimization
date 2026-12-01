@@ -233,6 +233,61 @@ def probability_chart(rows, series, title):
     return figure
 
 
+def noise_chart(rows, metric, baseline, title, chosen=None):
+    """Return a line chart of one number against the noise level p, one line per circuit.
+
+    rows: the rows of noise.sweep (the FakeFez rows are left out: they have no p).
+    metric: "p_optimal" or "p_valid". baseline: the random-guessing value, drawn as a
+    dashed grey line. The x-axis is symmetric-log, so p = 0 fits next to 0.001 ... 1.
+    chosen: optional (p, rows at that p), the level picked on the page: a vertical
+    line, and a large ring on each circuit's value there.
+    The exact values belong in a table next to the chart.
+    """
+    circuits = list(dict.fromkeys(row["circuit"] for row in rows))
+    if len(circuits) > len(SERIES):
+        raise ValueError(f"at most {len(SERIES)} circuits")
+    figure, ax = plt.subplots(figsize=(7.5, 4.2))
+    figure.patch.set_facecolor(SURFACE)
+    ax.set_facecolor(SURFACE)
+    levels = sorted({row["noise"] for row in rows if row["noise"] != "FakeFez"})
+    ax.plot(levels, [100 * baseline] * len(levels), color=MUTED, linewidth=1.5,
+            linestyle=(0, (4, 3)), label="Random guessing", zorder=2)
+    for slot, name in enumerate(circuits):
+        mine = sorted((row["noise"], row[metric]) for row in rows
+                      if row["circuit"] == name and row["noise"] != "FakeFez")
+        x, y = [p for p, _ in mine], [100 * v for _, v in mine]
+        # No value labels: the lines start close together, and the numbers are in the table.
+        ax.plot(x, y, color=SERIES[slot], linewidth=2, marker="o", markersize=5, label=name, zorder=3)
+    if chosen is not None:
+        p, picked = chosen
+        ax.axvline(p, color=INK_SECONDARY, linewidth=1, linestyle=(0, (2, 2)), zorder=1)
+        ax.annotate(f"your p = {p:g}", (p, 103), xytext=(4, 0), textcoords="offset points",
+                    fontsize=9, color=INK_SECONDARY, va="center")
+        for row in picked:
+            slot = circuits.index(row["circuit"])
+            ax.plot([p], [100 * row[metric]], marker="o", markersize=11, markerfacecolor="none",
+                    markeredgecolor=SERIES[slot], markeredgewidth=2, zorder=4)
+    # Fixed, so the axis does not jump when another p is picked: 0, then one step per
+    # factor of 10 from 0.0001 (the smallest level on the page's dial) up to 1.
+    ax.set_xscale("symlog", linthresh=0.0001)
+    ax.set_xticks(levels, [f"{p:g}" for p in levels])
+    ax.set_xlabel("Noise level p (error chance per gate)", fontsize=9, color=INK_SECONDARY)
+    ax.set_ylim(0, 105)
+    ax.set_yticks([0, 25, 50, 75, 100], ["0%", "25%", "50%", "75%", "100%"])
+    ax.grid(axis="y", color=GRID, linewidth=0.8, zorder=0)
+    ax.tick_params(length=0, labelsize=9, colors=MUTED)
+    for side in ("top", "right"):
+        ax.spines[side].set_visible(False)
+    for side in ("left", "bottom"):
+        ax.spines[side].set_color(BASELINE)
+    ax.set_title(title, loc="left", fontsize=11, color=INK, pad=12)
+    legend = ax.legend(loc="upper right", frameon=False, fontsize=9)
+    for text in legend.get_texts():
+        text.set_color(INK_SECONDARY)
+    figure.tight_layout()
+    return figure
+
+
 def stages_chart(frames, order, labels, title):
     """Return each tour's probability through both stages, as two panels side by side:
     Grover's iterations, then QAOA's improvements. One y-axis (0-100%) for both.

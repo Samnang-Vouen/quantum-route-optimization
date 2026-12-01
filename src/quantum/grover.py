@@ -144,7 +144,7 @@ def print_cost(k, backend=None):
 
 
 if __name__ == "__main__":
-    from qiskit_ibm_runtime.fake_provider import FakeBrisbane
+    from qiskit_ibm_runtime.fake_provider import FakeFez
 
     print_cost(3)
-    print_cost(3, FakeBrisbane())
+    print_cost(3, FakeFez())
