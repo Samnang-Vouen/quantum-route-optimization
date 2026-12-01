@@ -202,7 +202,7 @@ const used = [...new Set(D.frames.flatMap(f => f.lines.map(l => l.style)))];
 for (const s of used) {
   const item = document.createElement('span');
   item.innerHTML = `<svg width="26" height="10"><line x1="1" y1="5" x2="25" y2="5" stroke="${S[s].color}" stroke-width="${Math.min(S[s].weight, 8)}" stroke-dasharray="${S[s].dashArray || ''}"/></svg>`;
-  item.append(s);
+  item.append((D.legend && D.legend[s]) || s);  // a readable label, not the style's code name
   $('legend').append(item);
 }
 

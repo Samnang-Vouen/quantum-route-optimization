@@ -1,4 +1,4 @@
-"""Stage 2: QAOA with the Grover mixer (GM-QAOA), and standard QAOA to compare.
+"""Stage 2: QAOA with the Grover mixer (GM-QAOA).
 
 ``distances`` is a (k+1) x (k+1) table in km whose first row is the start.
 Qubit i*k + t holds x(i, t), as in grover.py. The angles ``params`` are
@@ -20,7 +20,8 @@ from src.quantum import grover
 from src.frames import RouteResult
 
 TIE_KM = 0.01  # routes have differ by at most 0.01km have the same length
-MAX_K = 3  # above this, U as one matrix does not fit in memory
+MAX_K = 4  # above this, one GM-QAOA run takes many minutes (k = 5: 2^25 amplitudes)
+MATRIX_MAX_K = 3  # up to here U is simulated as one matrix; k = 4 would need 64 GB
 
 
 # ---- cost -------------------------------------------------------------------
@@ -115,17 +116,22 @@ def outcome_costs(distances, k):
     larger, and a few leaked bitstrings would then hide the differences between
     tours. The routes are never listed.
     """
-    constant, linear, quadratic = cost_terms(distances, k)
     unit, bound = _scale(distances, k)
+    return np.where(grover.valid_mask(k), qubo_values(distances, k), bound / unit + 1.0)
+
+
+def qubo_values(distances, k):
+    """Return the QUBO cost (cost_terms) of every bitstring: the phase the cost layer
+    gives it is exp(-i * gamma * value)."""
+    constant, linear, quadratic = cost_terms(distances, k)
     n = k * k
-    x = np.arange(2 ** n)
-    bits = (x[:, None] >> np.arange(n)) & 1
+    bits = (np.arange(2 ** n)[:, None] >> np.arange(n)) & 1
     costs = np.full(2 ** n, constant)
     for a, v in linear.items():
         costs += v * bits[:, a]
     for (a, b), v in quadratic.items():
         costs += v * bits[:, a] * bits[:, b]
-    return np.where(grover.valid_mask(k), costs, bound / unit + 1.0)
+    return costs
 
 
 # ---- circuits ---------------------------------------------------------------
@@ -179,17 +185,6 @@ def gm_qaoa_circuit(params, p, U, distances, k):
     return qc
 
 
-def standard_qaoa_circuit(params, p, distances, k):
-    """Return |+...+>, then p rounds of cost layer and X mixer. Not measured."""
-    n = k * k
-    qc = QuantumCircuit(n, name="standard QAOA")
-    qc.h(range(n))
-    for layer in range(p):
-        qc.compose(cost_layer(params[layer], distances, k), inplace=True)
-        qc.rx(2 * params[p + layer], range(n))
-    return qc
-
-
 # ---- optimisation -----------------------------------------------------------
 
 def measure(probabilities, distances, k):
@@ -215,7 +210,7 @@ TRAIN_SHOTS = 1000  # shots per cost evaluation, as on a real device
 GAMMA_RANGE = (0.3, 300)  # gamma starts spread over this range on a log scale
 
 
-def _optimise(algorithm, build, distances, k, p, seed):
+def _optimise(algorithm, probabilities_of, distances, k, p, seed):
     """Minimise the expected cost with COBYLA from STARTS random starts.
 
     Like on a real device, the optimiser only sees TRAIN_SHOTS measured shots per
@@ -223,6 +218,9 @@ def _optimise(algorithm, build, distances, k, p, seed):
     starts spread from GAMMA_RANGE[0] to GAMMA_RANGE[1]: the cost unit is the
     longest leg, so the right size of gamma depends on the trip, and the optimiser
     has to find it.
+
+    probabilities_of(angles) returns the exact probability of every route-qubit
+    bitstring for [gamma_1..gamma_p, beta_1..beta_p].
 
     evaluations = cost evaluations over all starts. The frames are the
     improvements made by the best start (their probabilities are exact, for the
@@ -232,8 +230,6 @@ def _optimise(algorithm, build, distances, k, p, seed):
     """
     names, _ = _matrix(distances, k)
     began = perf_counter()
-    angles = ParameterVector("angle", 2 * p)
-    template = build(angles)  # built once, then only the angles change
     costs = outcome_costs(distances, k)
     shots = np.random.default_rng(seed + 1)
     evaluations = 0
@@ -248,8 +244,7 @@ def _optimise(algorithm, build, distances, k, p, seed):
             nonlocal evaluations
             evaluations += 1
             values = real_angles(x)
-            bound = template.assign_parameters(dict(zip(angles, values)))
-            probabilities = Statevector(bound).probabilities(range(k * k))
+            probabilities = probabilities_of(values)
             counts = shots.multinomial(TRAIN_SHOTS, probabilities / probabilities.sum())
             value = float(counts @ costs) / TRAIN_SHOTS  # what the device's shots say
             if not improvements or value < improvements[-1][0]:
@@ -292,26 +287,59 @@ def route_gate(k):
     return gate
 
 
+def state_simulator(distances, k, p):
+    """Return probabilities_of(angles) for GM-QAOA, simulated on state vectors.
+
+    For k = 4 the matrix U would need 64 GB, but GM-QAOA never needs U itself:
+    - the start is Grover's state |psi0> (grover.grover_state: 2^(k*k) numbers);
+    - the cost layer multiplies each amplitude by exp(-i * gamma * QUBO value);
+    - the mixer is I - (1 - exp(-i*beta)) |psi0><psi0| (§3.2 of docs/qaoa.md), which
+      only needs |psi0> again.
+    This gives the same probabilities as the circuit (checked against it for k <= 3).
+    """
+    psi0 = grover.grover_state(k)
+    phase = qubo_values(distances, k)
+
+    def probabilities_of(angles):
+        psi = psi0.copy()
+        for gamma, beta in zip(angles[:p], angles[p:]):
+            psi = psi * np.exp(-1j * gamma * phase)  # cost layer
+            psi = psi + (np.exp(-1j * beta) - 1) * np.vdot(psi0, psi) * psi0  # mixer
+        return np.abs(psi) ** 2
+
+    return probabilities_of
+
+
+def circuit_simulator(distances, k, p):
+    """Return probabilities_of(angles) for GM-QAOA, simulated as a circuit with U as one
+    matrix gate (route_gate). Used up to MATRIX_MAX_K."""
+    angles = ParameterVector("angle", 2 * p)
+    template = gm_qaoa_circuit(angles, p, route_gate(k), distances, k)  # built once
+
+    def probabilities_of(values):
+        bound = template.assign_parameters(dict(zip(angles, values)))
+        return Statevector(bound).probabilities(range(k * k))
+
+    return probabilities_of
+
+
+def gm_qaoa_probabilities(angles, p, distances, k):
+    """Return GM-QAOA's exact probability of every route-qubit bitstring."""
+    simulate = (circuit_simulator if k <= MATRIX_MAX_K else state_simulator)(distances, k, p)
+    return simulate(angles)
+
+
 def run_gm_qaoa(distances, k, p, seed=7):
     """Run Grover, then QAOA with the Grover mixer. Returns the shared result dict.
 
     The quality numbers (p_optimal, p_valid, approximation_ratio) are in every
-    frame; the last frame is the final answer.
+    frame; the last frame is the final answer. Up to k = 3 it simulates the circuit
+    with U as one matrix; for k = 4 it uses state vectors (state_simulator).
     """
     if k > MAX_K:
-        raise ValueError(f"k={k} needs U as a 2^{k * k} x 2^{k * k} matrix; use k <= {MAX_K}")
-    U = route_gate(k)  # it is used 2p+1 times per cost evaluation
-    return _optimise("gm_qaoa", lambda angles: gm_qaoa_circuit(angles, p, U, distances, k),
-                     distances, k, p, seed)
-
-
-def run_standard_qaoa(distances, k, p, seed=7):
-    """Run standard QAOA (uniform start, X mixer) with the same cost and optimiser."""
-    if k > MAX_K:
-        raise ValueError(f"k={k} is too slow here; use k <= {MAX_K}")
-    return _optimise("standard_qaoa",
-                     lambda angles: standard_qaoa_circuit(angles, p, distances, k),
-                     distances, k, p, seed)
+        raise ValueError(f"k={k} would take too long to simulate; use k <= {MAX_K}")
+    simulate = (circuit_simulator if k <= MATRIX_MAX_K else state_simulator)(distances, k, p)
+    return _optimise("gm_qaoa", simulate, distances, k, p, seed)
 
 
 def print_report(result):
@@ -330,5 +358,4 @@ if __name__ == "__main__":
 
     chosen = [data.START, "Siem Reap", "Battambang", "Kampot"]
     table = data.distance_matrix().loc[chosen, chosen]
-    print_report(run_standard_qaoa(table, 3, 2))
     print_report(run_gm_qaoa(table, 3, 2))

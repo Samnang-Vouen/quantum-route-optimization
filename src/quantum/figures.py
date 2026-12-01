@@ -10,7 +10,7 @@ import matplotlib
 
 matplotlib.use("Agg")  # draw to images, never to a window
 import matplotlib.pyplot as plt  # noqa: E402
-from qiskit import QuantumCircuit  # noqa: E402
+from qiskit import ClassicalRegister, QuantumCircuit, QuantumRegister  # noqa: E402
 from qiskit.circuit import Parameter  # noqa: E402
 
 from src.quantum import grover, qaoa  # noqa: E402
@@ -90,6 +90,27 @@ def _oracle_labelled(k):
     return qc
 
 
+MAX_DRAWN_ITERATIONS = 8  # more iterations (k = 4 has 41) are drawn as one box
+
+
+def _iteration_labels(iterations, word):
+    """One label per drawn box: every iteration, or one box for all of them.
+
+    A drawn box always stands for exactly one iteration's gates; with many
+    iterations the picture shows one box, labelled with how often it repeats, so
+    the drawing stays readable (the real circuit still has all of them).
+    """
+    if iterations <= MAX_DRAWN_ITERATIONS:
+        return [f"{word} {it}" for it in range(1, iterations + 1)]
+    return [f"{word} × {iterations}"]
+
+
+def _one_box(iterations):
+    if iterations <= MAX_DRAWN_ITERATIONS:
+        return ""
+    return f" (drawn as one box marked × {iterations}: the box is repeated {iterations} times)"
+
+
 # ---- circuits -----------------------------------------------------------------
 
 def grover_circuits(k):
@@ -102,13 +123,14 @@ def grover_circuits(k):
     iteration.append(grover.diffuser(n).to_gate(label="   Diffuser   "), range(n))
     overview = QuantumCircuit(total)
     overview.h(range(n))
-    for it in range(1, iterations + 1):
-        overview.append(iteration.to_gate(label=f"  Iteration {it}  "), range(total))
+    for label in _iteration_labels(iterations, "Iteration"):
+        overview.append(iteration.to_gate(label=f"  {label}  "), range(total))
 
     first_line = grover.line_check(grover.lines(k)[0], n, total)
     return [
         ("overview", f"Whole circuit: H on the {n} route qubits, then {iterations} iteration"
-         f"{'s' if iterations != 1 else ''}. Qubits {n}–{total - 1} are the {helpers} helpers",
+         f"{'s' if iterations != 1 else ''}{_one_box(iterations)}. Qubits {n}–{total - 1} are "
+         f"the {helpers} helpers",
          _draw(overview, fold=-1)),
         ("iteration", "One iteration: the oracle, then the diffuser (route qubits only)",
          _draw(iteration)),
@@ -131,20 +153,16 @@ def qaoa_circuits(distances, k, p):
     betas = [Parameter(f"β{i}") for i in range(1, p + 1)]
 
     # The Grover circuit as one box called U, so the mixer's structure is visible.
-    grover_circuit = grover.grover_valid_routes(k)[0]
+    grover_circuit = grover.grover_circuit(k)
     U = QuantumCircuit(total, name="U")
     U.append(grover_circuit.to_gate(label="U"), range(total))
     grover_name = U.data[0].operation.name
 
     gm = QuantumCircuit(total)
     gm.append(_box(grover_circuit, "  U  "), range(total))
-    standard = QuantumCircuit(n)
-    standard.h(range(n))
     for gamma, beta in zip(gammas, betas):
         gm.append(_box(qaoa.cost_layer(gamma, distances, k), f"Cost({gamma.name})"), range(n))
         gm.append(_box(qaoa.grover_mixer(beta, U, k), f"Mixer({beta.name})"), range(total))
-        standard.append(_box(qaoa.cost_layer(gamma, distances, k), f"Cost({gamma.name})"), range(n))
-        standard.rx(2 * beta, range(n))
 
     mixer = _relabel(qaoa.grover_mixer(betas[0], U, k),
                      {grover_name: "   U   ", f"{grover_name}_dg": "   U†   "})
@@ -182,12 +200,61 @@ def qaoa_circuits(distances, k, p):
          "and Grover mixer", _draw(gm, fold=-1)),
         ("mixer", "Grover mixer: U†, a phase on |0…0⟩ only, then U", _draw(mixer)),
         *cost_pictures,
-        ("standard_overview", f"Standard QAOA, p = {p}, for comparison: H on every qubit, "
-         "then cost layer and RX mixer", _draw(standard, fold=-1)),
     ]
 
 
+def whole_circuit(distances, k, p):
+    """Return (key, title, figure): the whole process as one circuit.
+
+    Stage 1, Grover: H on the route qubits, then every iteration (oracle + diffuser),
+    which leaves every valid route equally likely. Stage 2, QAOA: p rounds of cost
+    layer and Grover mixer, which move the probability onto the shortest route.
+    Then the route qubits are measured. It is the same circuit as
+    qaoa.gm_qaoa_circuit with Grover's circuit as U (the one the noise stage runs),
+    drawn with Grover's iterations visible instead of one box.
+    """
+    n, helpers, iterations = k * k, grover.helper_qubits(k), grover.grover_iterations(k)
+    route, helper = QuantumRegister(n, "route"), QuantumRegister(helpers, "helper")
+    result = ClassicalRegister(n, "result")
+    qc = QuantumCircuit(route, helper, result)
+    everything = [*route, *helper]
+
+    iteration = grover.validity_oracle(k).compose(grover.diffuser(n), qubits=range(n))
+    qc.barrier(label="Stage 1: Grover")
+    qc.h(route)
+    for label in _iteration_labels(iterations, "Grover"):
+        qc.append(_box(iteration, label), everything)
+
+    U = grover.grover_circuit(k)  # the mixer needs the whole Grover circuit
+    qc.barrier(label="Stage 2: QAOA")
+    for layer in range(1, p + 1):
+        gamma, beta = Parameter(f"γ{layer}"), Parameter(f"β{layer}")
+        qc.append(_box(qaoa.cost_layer(gamma, distances, k), f"Cost({gamma.name})"), route)
+        qc.append(_box(qaoa.grover_mixer(beta, U, k), f"Mixer({beta.name})"), everything)
+
+    qc.barrier(label="Measure")
+    qc.measure(route, result)
+    title = (f"The whole process as one circuit ({n} route qubits + {helpers} helpers): "
+             f"Grover, {iterations} iterations{_one_box(iterations)}, then QAOA, p = {p}, "
+             "then measure")
+    return "whole", title, _draw(qc, fold=-1)
+
+
 # ---- probability chart --------------------------------------------------------
+
+def _small_percent(v):
+    """A probability as a percentage, keeping the digits of tiny values: random guessing
+    for 4 provinces is 0.003% per tour, which "<0.1%" or "0.0%" would hide."""
+    if v == 0:
+        return "0%"
+    if 0.999 <= v < 1:  # 99.96% must not show as 100.0%
+        return f"{100 * v:.2f}%"
+    if v >= 0.001:
+        return f"{100 * v:.1f}%"
+    digits = 0
+    while round(100 * v, digits) == 0:
+        digits += 1
+    return f"{100 * v:.{digits}f}%"
 
 def probability_chart(rows, series, title):
     """Return a horizontal grouped bar chart of probabilities.
@@ -211,7 +278,7 @@ def probability_chart(rows, series, title):
                 zorder=2)
         if s == count - 1:  # label the result, not every bar
             for y, v in zip(positions, values):
-                text = "<0.1%" if v < 0.001 else f"{100 * v:.1f}%"  # never round a tiny value up
+                text = _small_percent(v)
                 ax.text(100 * v + 1, y, text, va="center", ha="left", fontsize=9, color=INK_SECONDARY)
     ax.set_yticks(range(len(rows)), rows, fontsize=10, color=INK)
     ax.invert_yaxis()  # first row at the top
@@ -222,8 +289,9 @@ def probability_chart(rows, series, title):
     for side in ("top", "right", "bottom"):
         ax.spines[side].set_visible(False)
     ax.spines["left"].set_color(BASELINE)
-    ax.set_title(title, loc="left", fontsize=11, color=INK, pad=12)
-    legend = ax.legend(loc="lower right", frameon=False, fontsize=9)
+    ax.set_title(title, loc="left", fontsize=11, color=INK, pad=28)  # the legend sits under it
+    legend = ax.legend(loc="lower left", bbox_to_anchor=(0, 1.0), ncol=count, frameon=False,
+                       fontsize=9, handlelength=1.2)
     for text in legend.get_texts():
         text.set_color(INK_SECONDARY)
     figure.tight_layout()
@@ -336,5 +404,117 @@ def noise_chart(levels, series, baseline, title, fez=None):
     legend = ax.legend(loc="upper right", frameon=False, fontsize=9)
     for text in legend.get_texts():
         text.set_color(INK_SECONDARY)
+    figure.tight_layout()
+    return figure
+
+
+# ---- comparison chart -----------------------------------------------------------
+
+def compare_chart(bars, random_level, title):
+    """Return a horizontal bar chart: each algorithm's chance of giving the shortest route.
+
+    bars: [(label, probability or None, kind, note)], top to bottom; kind is
+    "classical" (first colour), "quantum" (second colour) or "noise" (grey: noise made
+    the answer random). None means not known (drawn as text). note is printed after
+    the value. random_level: random guessing, drawn as a dashed line, or None.
+    """
+    colour = {"classical": SERIES[0], "quantum": SERIES[1], "noise": MUTED}
+    figure, ax = plt.subplots(figsize=(7.5, 0.9 + 0.55 * len(bars)))
+    figure.patch.set_facecolor(SURFACE)
+    ax.set_facecolor(SURFACE)
+    for y, (label, p, kind, note) in enumerate(bars):
+        if p is None:
+            ax.text(1, y, note, va="center", ha="left", fontsize=9, color=MUTED)
+            continue
+        ax.barh(y, 100 * p, height=0.55, color=colour[kind], zorder=2)
+        ax.text(100 * p + 1, y, _small_percent(p) + (f"  {note}" if note else ""), va="center",
+                ha="left", fontsize=9, color=INK_SECONDARY)
+    if random_level is not None:
+        ax.axvline(100 * random_level, color=INK, linewidth=1, linestyle=(0, (4, 3)), zorder=3)
+        ax.annotate(f"random guessing ({_small_percent(random_level)})",
+                    (100 * random_level, len(bars) - 0.45), xytext=(4, 0),
+                    textcoords="offset points", va="bottom", ha="left", fontsize=8, color=MUTED)
+    ax.set_yticks(range(len(bars)), [label for label, _, _, _ in bars], fontsize=10, color=INK)
+    ax.set_ylim(len(bars) - 0.3, -0.6)  # first bar at the top, room below for the label
+    ax.set_xlim(0, 135)  # room for the labels after a 100% bar
+    ax.set_xticks([0, 25, 50, 75, 100], ["0%", "25%", "50%", "75%", "100%"], fontsize=9,
+                  color=MUTED)
+    ax.set_xlabel("Chance of getting the shortest route", fontsize=9, color=INK_SECONDARY)
+    ax.tick_params(length=0)
+    ax.grid(axis="x", color=GRID, linewidth=0.8, zorder=0)
+    for side in ("top", "right", "bottom"):
+        ax.spines[side].set_visible(False)
+    ax.spines["left"].set_color(BASELINE)
+    from matplotlib.patches import Patch
+    used = [kind for kind in ("classical", "quantum", "noise") if any(b[2] == kind for b in bars)]
+    names = {"classical": "Classical", "quantum": "Quantum", "noise": "Quantum, random (noise)"}
+    legend = ax.legend([Patch(color=colour[kind]) for kind in used], [names[kind] for kind in used],
+                       loc="lower left", bbox_to_anchor=(0, 1.0), ncol=len(used),
+                       frameon=False, fontsize=9, handlelength=1.2)
+    for text in legend.get_texts():
+        text.set_color(INK_SECONDARY)
+    ax.set_title(title, loc="left", fontsize=11, color=INK, pad=28)  # the legend sits under it
+    figure.tight_layout()
+    return figure
+
+
+# ---- scaling chart --------------------------------------------------------------
+
+SCALING_LINES = {  # series -> (label, colour slot, line style, marker)
+    "brute_force": ("Brute force: routes tried (k!)", 0, "-", "o"),
+    "nearest_neighbour": ("Nearest neighbour: distances compared", 2, "-", "s"),
+    "two_opt": ("2-opt: routes scored", 2, (0, (1, 1.5)), "D"),
+    "grover": ("Grover, this project: oracle calls", 1, "-", "o"),
+    "grover_ideal": ("Grover, ideal encoding (theory): oracle calls", 1, (0, (5, 3)), None),
+}
+
+
+def scaling_chart(work, current_k, simulated_max_k, title):
+    """Return a log-scale chart of how each algorithm's work grows with the number of
+    provinces k. work: {series: {k: steps}} (src/scaling.py). current_k: the chosen
+    trip, marked with a ring. simulated_max_k: up to here the quantum algorithms are
+    simulated in this project; the region is shaded."""
+    figure, ax = plt.subplots(figsize=(8.5, 4.8))
+    figure.patch.set_facecolor(SURFACE)
+    ax.set_facecolor(SURFACE)
+    ks = sorted(work["brute_force"])
+    ax.axvspan(ks[0] - 0.3, simulated_max_k + 0.3, color=GRID, alpha=0.5, zorder=0, lw=0)
+    ax.text(ks[0] - 0.2, 0.97, f"quantum simulated here (k ≤ {simulated_max_k})",
+            transform=ax.get_xaxis_transform(), va="top", ha="left", fontsize=8, color=MUTED)
+    ends = {}  # series -> log10 of the line's last value, where its label goes
+    for name, (label, slot, style, marker) in SCALING_LINES.items():
+        values = work[name]
+        xs = sorted(values)
+        ys = [values[k] for k in xs]
+        ax.plot(xs, ys, color=SERIES[slot], linestyle=style, linewidth=2, marker=marker,
+                markersize=4, zorder=3)
+        ends[name] = (xs[-1], ys[-1])
+        if current_k in values:
+            ax.plot([current_k], [values[current_k]], marker="o", markersize=11,
+                    markerfacecolor="none", markeredgecolor=INK, markeredgewidth=1.2, zorder=4)
+    ax.set_yscale("log")
+    # Labels at the line ends, pushed apart where lines end close together (log scale).
+    from math import log10
+    placed, gap = [], 0.45  # at least this many powers of ten between two labels
+    for name in sorted(ends, key=lambda n: ends[n][1]):
+        y = log10(ends[name][1])
+        if placed and y - placed[-1] < gap:
+            y = placed[-1] + gap
+        placed.append(y)
+        label, slot = SCALING_LINES[name][0], SCALING_LINES[name][1]
+        ax.annotate(label, ends[name], xytext=(ends[name][0] + 0.15, 10 ** y),
+                    textcoords="data", va="center", fontsize=8.5, color=SERIES[slot])
+    ax.set_xticks(ks, [str(k) for k in ks], fontsize=9, color=MUTED)
+    ax.set_xlim(ks[0] - 0.3, ks[-1] + 0.3)
+    ax.set_xlabel("Provinces to visit, k  (ring: your trip)", fontsize=9, color=INK_SECONDARY)
+    ax.set_ylabel("Work: basic steps (log scale)", fontsize=9, color=INK_SECONDARY)
+    ax.tick_params(axis="y", labelsize=9, colors=MUTED)
+    ax.tick_params(length=0)
+    ax.grid(axis="y", color=GRID, linewidth=0.8, zorder=0)
+    for side in ("top", "right"):
+        ax.spines[side].set_visible(False)
+    for side in ("left", "bottom"):
+        ax.spines[side].set_color(BASELINE)
+    ax.set_title(title, loc="left", fontsize=11, color=INK, pad=12)
     figure.tight_layout()
     return figure

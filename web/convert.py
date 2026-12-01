@@ -11,9 +11,8 @@ import networkx as nx
 from src import data
 from src.quantum import grover, qaoa
 
-MAX_SEARCH_FRAMES = 80  # road searches settle tens of thousands of nodes
-TREE_STEP_KM = 1.5  # the drawn search tree skips road points closer than this
 MAX_QAOA_FRAMES = 20  # an optimiser run saves hundreds, most of them alike
+MAX_GROVER_FRAMES = 12  # 4 provinces have 41 iterations: show 12, evenly spaced
 GROVER_STEPS = 5  # drawn steps per Grover iteration, so that the growth is smooth
 QAOA_STEPS = 2
 ROAD_STEP_KM = 1.0  # roads are drawn with one point per km
@@ -31,6 +30,20 @@ def arrow(route):
 def places(names):
     table = data.load_provinces()
     return {n: [float(table.lat[n]), float(table.lon[n])] for n in names}
+
+
+# What each line style means, shown in the legend under the map (per animation).
+LEGENDS = {
+    "brute_force": {"current": "Route being tried", "best": "Shortest so far"},
+    "nearest_neighbour": {"current": "Route so far", "best": "Answer"},
+    "two_opt": {"current": "Current route", "explored": "Before the swap", "best": "Answer"},
+    "best_route": {"best": "Shortest route"},
+    "quantum": {"grover": "Grover: probability of each tour",
+                "frontier": "Oracle: valid routes marked (sign flipped to −)",
+                "qaoa": "QAOA: probability of each tour",
+                "explored": "Grover's result (grey trace)",
+                "best": "Most likely answer"},
+}
 
 
 def _player(title, how, names, frames, legs=None, **extra):
@@ -66,125 +79,54 @@ def brute_force(result, names, legs):
              ["This route", km(f["cost_km"])], ["Best so far", km(f["best_cost_km"])]]))
     frames.append(_final(result, "Routes tried"))
     return _player("Brute force", "Tries every possible order and keeps the shortest one.",
-                   names, frames, legs)
+                   names, frames, legs, legend=LEGENDS["brute_force"])
 
 
-def held_karp(result, names, legs):
+def nearest_neighbour(result, names, legs):
     frames = []
-    for number, f in enumerate(result["frames"], 1):
-        stats = [["Table updates", f"{number:,} of {len(result['frames']):,}"],
-                 ["Length so far", km(f["cost_km"])]]
-        if f["best_route"] is None:
-            visited = ", ".join(sorted(f["route"][1:]))
-            cap = f"Shortest way found to visit {{{visited}}} ending at {f['route'][-1]}"
-            style = "partial"
-        else:
-            cap, style = f"Return to {data.START}: {arrow(f['route'])}", "best"
-        # only the last leg is new: the rest comes from the table
-        line = {"route": f["route"], "style": style, "grow": len(f["route"]) - 2}
-        frames.append(_frame(cap, [line], f["route"], stats))
-    frames.append(_final(result, "Table values compared"))
-    return _player("Held-Karp",
-                   "For each set of visited provinces and each last province, keeps only the "
-                   "shortest way to get there.", names, frames, legs)
-
-
-def nearest_neighbour_2opt(result, names, legs):
-    frames, previous = [], None
-    swaps = 0
     for f in result["frames"]:
-        last_leg = len(f["route"]) - 2
-        lines = [{"route": f["route"], "style": "current", "grow": last_leg}]
-        if f["stage"] == "two_opt":
-            swaps += 1
-            lines[0]["grow"] = 0  # a swap makes a whole new route
-            lines.insert(0, {"route": previous, "style": "explored", "weight": 11, "opacity": 0.6})
-            cap = f"2-opt swap {swaps}: reverse part of the route, which makes it shorter"
-            stats = [["Before (grey)", km(previous_km)], ["After", km(f["cost_km"])]]
+        lines = [{"route": f["route"], "style": "current", "grow": len(f["route"]) - 2}]
+        cap = (f"Back to {data.START}: the route is complete" if f["best_route"]
+               else f"Go to the nearest unvisited province: {f['route'][-1]}")
+        frames.append(_frame(cap, lines, f["route"], [["Length so far", km(f["cost_km"])]]))
+    frames.append(_final(result, "Distances compared"))
+    return _player("Nearest neighbour",
+                   "Always drives to the nearest unvisited province, then back to "
+                   f"{data.START}. Fast, but not always the shortest.", names, frames, legs,
+                   legend=LEGENDS["nearest_neighbour"])
+
+
+def two_opt(result, names, legs):
+    frames, previous, previous_km, swaps = [], None, None, 0
+    for f in result["frames"]:
+        if f["stage"] == "two_opt_start":
+            cap = "Start from the provinces in the order given"
+            lines = [{"route": f["route"], "style": "current"}]
+            stats = [["Length", km(f["cost_km"])]]
         else:
-            cap = ("Greedy route is complete" if f["best_route"]
-                   else f"Go to the nearest unvisited province: {f['route'][-1]}")
-            stats = [["Length so far", km(f["cost_km"])]]
+            swaps += 1
+            cap = f"Swap {swaps}: reverse part of the route, which makes it shorter"
+            lines = [{"route": previous, "style": "explored", "weight": 11, "opacity": 0.6},
+                     {"route": f["route"], "style": "current", "grow": 0}]
+            stats = [["Before (grey)", km(previous_km)], ["After", km(f["cost_km"])]]
         frames.append(_frame(cap, lines, f["route"], stats))
         previous, previous_km = f["route"], f["cost_km"]
-    if not swaps:
-        frames.append(_frame("2-opt found no swap that makes the route shorter",
+    if not swaps and previous:
+        frames.append(_frame("No reversal makes the route shorter",
                              [{"route": previous, "style": "current"}], previous,
                              [["Swaps", "0"], ["Length", km(previous_km)]]))
     frames.append(_final(result, "Routes scored"))
-    return _player("Nearest neighbour + 2-opt",
-                   "Always drives to the nearest unvisited province, then reverses parts of the "
-                   "route while that helps. Fast, but not always the shortest.", names, frames, legs)
+    return _player("2-opt",
+                   "Starts from the provinces in the order given, then reverses parts of the "
+                   "route while that makes it shorter. Not always the shortest.",
+                   names, frames, legs, legend=LEGENDS["two_opt"])
 
 
 def best_route(title, how, route, names, stats, legs):
     """Return a player with one frame that shows a finished route."""
     return _player(title, how, names, [_frame(
-        arrow(route), [{"route": route, "style": "best"}], route, stats)], legs)
-
-
-# ---- road searches ----------------------------------------------------------
-
-def _thin_tree(frames):
-    """Return (pieces, count after each frame) of a search tree with fewer points.
-
-    Keeps every fork and every end, and one point per TREE_STEP_KM in between.
-    """
-    children = {}
-    for f in frames:
-        if f["from"]:
-            children[tuple(f["from"])] = children.get(tuple(f["from"]), 0) + 1
-    anchor = {}  # road point -> (the last kept point on its way, its km)
-    pieces, counts = [], []
-    for f in frames:
-        here = tuple(f["point"])
-        if f["from"] is None:
-            anchor[here] = (here, f["cost_km"])
-        else:
-            kept, kept_km = anchor[tuple(f["from"])]
-            if children.get(here, 0) != 1 or f["cost_km"] - kept_km >= TREE_STEP_KM:
-                pieces.append([round(v, 4) for v in (*kept, *here)])
-                anchor[here] = (here, f["cost_km"])
-            else:
-                anchor[here] = (kept, kept_km)
-        counts.append(len(pieces))
-    return pieces, counts
-
-
-def road_search(result, graph, title, how, unit):
-    """result of dijkstra_path or astar_path on `graph`. unit: what one node is."""
-    table = data.load_provinces()
-    found_at = {}
-    for p in table.itertuples():
-        node, _ = data.nearest_node(graph, p.lat, p.lon)
-        point = (graph.nodes[node]["y"], graph.nodes[node]["x"])
-        found_at.setdefault(point, []).append(p.Index)
-
-    steps = result["frames"]
-    pieces, counts = _thin_tree(steps)
-    shown = max(1, len(steps) // MAX_SEARCH_FRAMES)
-    settled, frames = [], []
-    for number, f in enumerate(steps, 1):
-        new = found_at.get(tuple(f["point"]), [])
-        settled += new
-        # one frame per batch, and always one when a province is reached
-        if new or number % shown == 0 or number == len(steps):
-            cap = (f"Settled {', '.join(new)}" if new else
-                   f"Searching {km(f['cost_km'])} by road from {result['best_route'][0]}")
-            frames.append(_frame(
-                cap, [{"tree": counts[number - 1], "style": "explored"}], settled,
-                [[f"Settled {unit}", f"{number:,}"], ["Settled provinces", str(len(settled))],
-                 ["Distance here", km(f["cost_km"])]]))
-    path = [[round(a, 4), round(b, 4)] for a, b in steps[-1]["path"]]
-    start, end = result["best_route"]
-    frames.append(_frame(
-        f"Shortest road from {start} to {end}",
-        [{"tree": counts[-1], "style": "explored"}, {"coords": path, "style": "path"}],
-        [start, end],
-        [["Road length", km(result["best_cost_km"])], [f"Settled {unit}", f"{len(steps):,}"]]))
-    player = _player(title, how, list(table.index), frames, tree=pieces)
-    player["labels"] = [start, end]
-    return player
+        arrow(route), [{"route": route, "style": "best"}], route, stats)], legs,
+        legend=LEGENDS["best_route"])
 
 
 # ---- Grover then QAOA -------------------------------------------------------
@@ -265,7 +207,7 @@ def _tour_road(tour, legs, shift):
 def quantum(tours, lengths, frames, names, how, legs):
     """tours, lengths and every tour_prob use the same order. legs: see road_legs.
 
-    Grover has no "next place" like Dijkstra: it holds all bitstrings at once. So
+    Grover has no "next place" like a classical search: it holds all bitstrings at once. So
     the drawn length of a tour is its probability compared with an equal share:
     all tours grow from Phnom Penh together, and QAOA makes the unlikely ones
     shrink back. Frames between two real steps are marked "in between".
@@ -318,7 +260,7 @@ def quantum(tours, lengths, frames, names, how, legs):
             out.append(picture(mixed, f"{cap} (in between)", style))
         out.append(picture(after, cap, style, sign))
 
-    grover_frames = [f for f in frames if f["stage"] == "grover"]
+    grover_frames = _spread([f for f in frames if f["stage"] == "grover"], MAX_GROVER_FRAMES)
     qaoa_frames = _spread([f for f in frames if f["stage"] == "qaoa"], MAX_QAOA_FRAMES)
     out.append(picture(grover_frames[0], f"Stage 1 · {grover_frames[0]['label']}", "grover", "+"))
     for before, after in zip(grover_frames, grover_frames[1:]):
@@ -336,4 +278,5 @@ def quantum(tours, lengths, frames, names, how, legs):
                       [{"road": j, "style": "explored", "opacity": 0.55} for j in order]
                       + [{"road": top, "style": "best", "opacity": 1}], names,
                       [["Probability", f"{last[top]:.1%}"], ["Route length", km(lengths[top])]]))
-    return _player("Grover then QAOA", how, names, out, roads=[roads[j] for j in range(count)])
+    return _player("Grover then QAOA", how, names, out, roads=[roads[j] for j in range(count)],
+                   legend=LEGENDS["quantum"])

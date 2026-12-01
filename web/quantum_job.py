@@ -8,6 +8,7 @@ Nothing here calls Streamlit.
 """
 import os
 import pickle
+from time import perf_counter
 
 from src import data
 from src.quantum import grover, noise, qaoa
@@ -32,8 +33,10 @@ def compute(chosen, layers, path):
     Saves the result to path (a pathlib.Path) and returns it.
     """
     table, k = _table(chosen)
-    result = qaoa.run_gm_qaoa(table, k, layers)
+    began = perf_counter()
     _, grover_frames = grover.grover_valid_routes(k)
+    grover_ms = (perf_counter() - began) * 1000
+    result = qaoa.run_gm_qaoa(table, k, layers)
     lengths = qaoa.route_lengths(table, k)
     out = {
         "tours": convert.tour_names(chosen),
@@ -41,15 +44,17 @@ def compute(chosen, layers, path):
         "frames": grover_frames + result["frames"],
         "evaluations": result["evaluations"],
         "angles": result["angles"],  # to rebuild the same circuit for the noise sweep
+        "grover_ms": grover_ms,  # time to SIMULATE Grover (the frames) on this computer
+        "qaoa_ms": result["runtime_ms"],  # time to simulate and train QAOA
     }
     _save(out, path)
     return out
 
 
 def compute_noise(chosen, layers, path, quantum_path):
-    """Run Grover, GM-QAOA and standard QAOA on every device (noise.sweep).
+    """Run Grover and GM-QAOA on every device (noise.sweep).
 
-    The QAOA angles are the best ones from the noiseless runs; they are not trained
+    The QAOA angles are the best ones from the noiseless run; they are not trained
     again under noise. GM-QAOA's angles come from compute()'s saved result, which runs
     first in the same worker; if it is missing, compute() runs here.
     """
@@ -58,8 +63,7 @@ def compute_noise(chosen, layers, path, quantum_path):
         gm = pickle.loads(quantum_path.read_bytes())
     else:
         gm = compute(chosen, layers, quantum_path)
-    standard = qaoa.run_standard_qaoa(table, k, layers)
-    out = noise.sweep(table, k, layers, gm["angles"], standard["angles"])
+    out = noise.sweep(table, k, layers, gm["angles"])
     out["tours"] = convert.tour_names(chosen)
     out["lengths"] = [qaoa.route_lengths(table, k)[o] for o in grover.unique_tours(k)]
     _save(out, path)

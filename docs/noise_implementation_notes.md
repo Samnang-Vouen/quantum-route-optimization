@@ -5,8 +5,28 @@ A handover note for implementing the last stage: running the quantum circuits on
 were measured on this project's code. Read [grover.md](grover.md), [qaoa.md](qaoa.md)
 and [grover_qaoa_connection.md](grover_qaoa_connection.md) first if you have not.
 
-**Status:** not started, apart from one change in `qaoa.py` (section 2).
-`src/quantum/noise.py` is an empty placeholder.
+**Status: done.** The result is described in [noise.md](noise.md); this note is kept as
+the record of the plan. Where the build differs from the plan:
+
+- **k = 3 GM-QAOA is estimated, not simulated offline.** After the plan was written, the
+  Grover oracle was changed to check rows and columns with 2k helper qubits
+  ([grover.md §2.1](grover.md#21-the-oracle-mark-the-valid-routes)). Grover and GM-QAOA
+  for k = 3 now have 15 qubits, too many for a density matrix, so both are estimated
+  (f × ideal + (1 − f) × random, [noise.md §3](noise.md#3-simulated-or-estimated)). With
+  f below 10⁻¹⁹ the answer is random guessing either way, and no offline file is needed.
+- **The whole sweep runs in the web app's background job** (about 15 seconds), because
+  the estimated circuits are instant.
+- **Density matrix for every simulated circuit** (section 4 suggested checking it):
+  4,000 shots are then cheap samples from one noisy state.
+- **The circuit sizes in section 3 are for the old listing oracle.** The current sizes
+  are in [noise.md §2](noise.md#2-from-circuit-to-chip): Grover k = 3 has 15,038
+  two-qubit gates on FakeFez (was 26,398), GM-QAOA 78,432 (was about 135,000).
+- **QAOA's training changed too** (fair cost scale, γ on a log scale, 1,000 shots per
+  evaluation; [qaoa.md §4](qaoa.md#4-finding-the-angles)), so the ideal numbers in
+  section 5 are now: Grover 94.5% / 99.68%, GM-QAOA 98.6% / 95.0% (k = 2 / k = 3, docs
+  order).
+- **Standard QAOA was later removed from the project.** The sweep runs Grover and GM-QAOA
+  only. Every mention of standard QAOA below belongs to the original plan.
 
 ---
 
@@ -34,7 +54,7 @@ fully random, and compare the three circuits under noise.
 |---|---|
 | [`src/quantum/grover.py`](../src/quantum/grover.py) | `grover_valid_routes(k)` returns `(circuit, frames)`. The circuit is U: no measurements, starts from `\|0…0⟩`. `circuit_cost(circuit, backend)` and `print_cost(k, backend)` transpile and count gates. **`python -m src.quantum.grover` still uses `FakeBrisbane`; switch it to `FakeFez`.** |
 | [`src/quantum/qaoa.py`](../src/quantum/qaoa.py) | **Already changed for you:** `run_gm_qaoa` and `run_standard_qaoa` now return `result["angles"]`, the best `[γ₁..γₚ, β₁..βₚ]`. Rebuild the circuits with `gm_qaoa_circuit(angles, p, U, distances, k)` and `standard_qaoa_circuit(angles, p, distances, k)`. Also useful: `route_lengths`, `TIE_KM`, `MAX_K`. |
-| [`src/quantum/noise.py`](../src/quantum/noise.py) | empty placeholder: all the new algorithm code goes here |
+| [`src/quantum/noise.py`](../src/quantum/noise.py) | (was an empty placeholder; now holds the stage, see [noise.md](noise.md)) |
 | [`src/quantum/figures.py`](../src/quantum/figures.py) | chart and circuit-drawing helpers, with the colour palette. Add the noise charts here. |
 | [`web/quantum_job.py`](../web/quantum_job.py) | the background job (Grover then GM-QAOA) that runs in a worker **process**. **It does not save `angles` yet: add `"angles": result["angles"]` to the saved dict.** |
 | [`web/app.py`](../web/app.py) | the page. `start_quantum`, `quantum_state` and `wait_for_quantum` run and poll the background job; results are saved in `.cache/quantum/`. |
@@ -283,12 +303,12 @@ saves the rows (circuit, noise level, the numbers above) to a file, for example
 
 ## 9. Checklist
 
-- [ ] `web/quantum_job.py` saves `"angles"` in the GM-QAOA result
-- [ ] `noise.py`: `depolarizing_model`, `device_model`, `compile_for_device`, `run`, the numbers, the sweep
-- [ ] `python -m src.quantum.noise` runs the docs example and saves the results
-- [ ] `python -m src.quantum.grover` uses `FakeFez` instead of `FakeBrisbane`
-- [ ] Sanity checks in section 5 pass (p = 0 ideal, p = 1 random)
-- [ ] k = 3 GM-QAOA sweep run once offline and saved
-- [ ] `figures.py`: noise charts
-- [ ] Web app: background noise job, Noise tab, k = 3 GM-QAOA read from the offline file
-- [ ] Docs updated (section 8)
+- [x] `web/quantum_job.py` saves `"angles"` in the GM-QAOA result
+- [x] `noise.py`: `depolarizing_model`, `device_model`, `compile_for_device`, `run`, the numbers, the sweep
+- [x] `python -m src.quantum.noise` runs the docs example and saves the results
+- [x] `python -m src.quantum.grover` uses `FakeFez` instead of `FakeBrisbane`
+- [x] Sanity checks in section 5 pass (p = 0 ideal, p = 1 random)
+- [x] ~~k = 3 GM-QAOA sweep run once offline and saved~~ not needed: estimated (see Status)
+- [x] `figures.py`: noise charts
+- [x] Web app: background noise job, Noise tab, device picker in the sidebar
+- [x] Docs updated (section 8)

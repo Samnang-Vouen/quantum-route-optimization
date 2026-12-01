@@ -87,7 +87,7 @@ def road_distances(graph, provinces):
 
     Roads count as two-way, so the matrix is symmetric. Each capital is joined to
     its nearest road point; that gap (straight line, at most a few km) is added at
-    both ends, the same as the Dijkstra and A* tabs do.
+    both ends.
     """
     roads = graph.to_undirected()
     snapped = [nearest_node(roads, p.lat, p.lon) for p in provinces.itertuples()]

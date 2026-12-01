@@ -117,7 +117,8 @@ def route_unitary(k):
     With the helpers starting (and ending) in |0>, the circuit acts on the route
     qubits as (D O)^r H, where O flips the sign of valid routes and D = 2|s><s| - I.
     Simulating this 2^(k*k) matrix is much faster than the circuit with its helpers;
-    tests check that both give the same state.
+    tests check that both give the same state. It fits in memory up to k = 3 (512 x
+    512); for k = 4 it would be 64 GB, so k = 4 uses grover_state instead.
     """
     n, r = k * k, grover_iterations(k)
     size = 2 ** n
@@ -169,33 +170,80 @@ def _frame(label, probability, k):
     }
 
 
+CIRCUIT_SIMULATION_MAX_QUBITS = 15  # above this (k >= 4), the frames use grover_states
+
+
+def grover_circuit(k):
+    """Return the Grover circuit: k*k route qubits, then the helper qubits.
+
+    It starts from |00...0>, includes the first layer of H gates and is not
+    measured, so QAOA can use it as U.
+    """
+    n = k * k
+    one_iteration = validity_oracle(k).compose(diffuser(n), qubits=range(n))
+    circuit = QuantumCircuit(total_qubits(k), name="grover")
+    circuit.h(range(n))
+    for _ in range(grover_iterations(k)):
+        circuit.compose(one_iteration, inplace=True)
+    return circuit
+
+
+def grover_states(k):
+    """Yield Grover's state on the k*k route qubits after 0, 1, ..., r iterations.
+
+    The same operations as the circuit, applied to a vector of 2^(k*k) amplitudes:
+    the oracle flips the sign of the valid routes (valid_mask: the same row/column
+    rule, no route list), and the diffuser reflects every amplitude about the mean.
+    The helpers are left out because they always return to |0>. A vector of 65,536
+    numbers for k = 4, where the circuit with its 8 helpers would need 2^24.
+    """
+    size = 2 ** (k * k)
+    valid = valid_mask(k)
+    psi = np.full(size, 1 / sqrt(size), dtype=complex)
+    yield psi
+    for _ in range(grover_iterations(k)):
+        psi = np.where(valid, -psi, psi)  # oracle
+        psi = 2 * psi.mean() - psi  # diffuser: 2|s><s| - I, inversion about the mean
+        yield psi
+
+
+def grover_state(k):
+    """Return Grover's final state on the route qubits (see grover_states)."""
+    *_, psi = grover_states(k)
+    return psi
+
+
 def grover_valid_routes(k):
     """Return (circuit, frames).
 
-    The circuit has k*k route qubits and then the helper qubits. It starts from
-    |00...0>, includes the first layer of H gates and is not measured, so QAOA can
-    use it as U. The probabilities in the frames are exact, from simulating this
-    circuit (helpers included).
+    The circuit is grover_circuit(k). The probabilities in the frames are exact.
+    Up to 15 qubits (k <= 3) they come from simulating the circuit itself, helpers
+    included; for k = 4 (24 qubits) that takes minutes, so they come from
+    grover_states, which is checked against the circuit for k <= 3.
     """
     n, iterations = k * k, grover_iterations(k)
-    one_iteration = validity_oracle(k).compose(diffuser(n), qubits=range(n))
+    circuit = grover_circuit(k)
     orders = list(permutations(range(k)))
     # The helpers are the high qubits and are back at 0, so a route keeps its index.
     valid_states = [int(encode_route(order, k), 2) for order in orders]
+    labels = [f"Start: all 2^{n} bitstrings equal"]
+    labels += [f"Grover iteration {it}/{iterations}" for it in range(1, iterations + 1)]
 
-    circuit = QuantumCircuit(total_qubits(k), name="grover")
-    circuit.h(range(n))
-    simulated = circuit.copy()  # the same circuit, plus a snapshot per iteration
+    if circuit.num_qubits > CIRCUIT_SIMULATION_MAX_QUBITS:
+        frames = [_frame(label, dict(zip(orders, np.abs(psi[valid_states]) ** 2)), k)
+                  for label, psi in zip(labels, grover_states(k))]
+        return circuit, frames
+
+    one_iteration = validity_oracle(k).compose(diffuser(n), qubits=range(n))
+    simulated = QuantumCircuit(total_qubits(k))  # the same circuit, plus snapshots
+    simulated.h(range(n))
     simulated.save_amplitudes_squared(valid_states, label="0")
     for it in range(1, iterations + 1):
-        circuit.compose(one_iteration, inplace=True)
         simulated.compose(one_iteration, inplace=True)
         simulated.save_amplitudes_squared(valid_states, label=str(it))
 
     backend = AerSimulator(method="statevector")
     saved = backend.run(transpile(simulated, backend, optimization_level=0)).result().data()
-    labels = [f"Start: all 2^{n} bitstrings equal"]
-    labels += [f"Grover iteration {it}/{iterations}" for it in range(1, iterations + 1)]
     frames = [_frame(label, dict(zip(orders, saved[str(it)])), k)
               for it, label in enumerate(labels)]
     return circuit, frames

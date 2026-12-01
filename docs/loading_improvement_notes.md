@@ -1,5 +1,10 @@
 # Faster loading of the web app: implementation notes
 
+> **Note (later change):** Held-Karp, Dijkstra and A* were removed from the project, and
+> nearest neighbour + 2-opt was split into two separate algorithms, *nearest neighbour*
+> and *2-opt* (2-opt now starts from the provinces in the order given). The
+> measurements below were made before that and are kept as a record.
+
 A handover note for making the Streamlit app ([`web/app.py`](../web/app.py)) load faster.
 The rule for this task is **measure, don't guess**: every change must be justified by a
 timing, and the result shown as timings **before and after**.

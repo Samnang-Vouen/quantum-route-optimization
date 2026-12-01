@@ -29,7 +29,7 @@ from math import exp, log1p
 from time import perf_counter
 
 import numpy as np
-from qiskit import ClassicalRegister, transpile
+from qiskit import ClassicalRegister, QuantumCircuit, transpile
 from qiskit.quantum_info import Statevector
 from qiskit_aer import AerSimulator
 from qiskit_aer.noise import NoiseModel, depolarizing_error
@@ -41,7 +41,7 @@ SHOTS = 4000
 SEED = 7  # transpiler and simulator, so every run gives the same numbers
 SIMULATE_MAX_TWO_QUBIT = 30_000  # larger circuits are estimated (see above)
 SIMULATE_MAX_QUBITS = 10  # a density matrix of 2^10 x 2^10; 15 qubits would need 16 GB
-CIRCUITS = ("Grover", "GM-QAOA", "Standard QAOA")
+CIRCUITS = ("Grover", "GM-QAOA")
 IDEAL, FEZ = "ideal", "FakeFez"  # device keys next to the p values
 
 
@@ -113,6 +113,12 @@ def survival(compiled, device, counts=None):
         counts = counts or gate_counts(compiled)
         gates = counts["two_qubit"] + counts["noisy_one_qubit"]
         return 0.0 if device >= 1 else exp(gates * log1p(-device))
+    return exp(log_survival(compiled))
+
+
+def log_survival(compiled):
+    """log of FakeFez's chance that every gate (and readout) of a compiled circuit
+    works: the sum of log(1 - error) over its gates, from the chip's own error rates."""
     target, total = fake_fez().target, 0.0
     for step in compiled.data:
         name = step.operation.name
@@ -122,7 +128,7 @@ def survival(compiled, device, counts=None):
         props = target[name].get(qargs) if name in target else None
         error = getattr(props, "error", None) or 0.0
         total += log1p(-min(error, 0.999999))
-    return exp(total)
+    return total
 
 
 # ---- running ------------------------------------------------------------------
@@ -169,41 +175,104 @@ def random_baseline(distances, k):
 
 # ---- the sweep ----------------------------------------------------------------
 
-def circuits(distances, k, p, gm_angles, standard_angles):
+FULL_COMPILE_MAX_QUBITS = 15  # larger circuits (k = 4) are compiled part by part
+
+
+def circuits(distances, k, p, gm_angles):
     """{name: (circuit for the device, circuit for the exact ideal probabilities)}.
 
     The device needs U gate by gate, helper qubits included. The ideal
     probabilities use U as one matrix on the route qubits (qaoa.route_gate), which
-    is much faster and gives the same state.
+    is much faster and gives the same state. Only for k <= qaoa.MATRIX_MAX_K.
     """
-    U, _ = grover.grover_valid_routes(k)
+    U = grover.grover_circuit(k)
     U_matrix = qaoa.route_gate(k)
     return {
         "Grover": (U, U_matrix),
         "GM-QAOA": (qaoa.gm_qaoa_circuit(gm_angles, p, U, distances, k),
                     qaoa.gm_qaoa_circuit(gm_angles, p, U_matrix, distances, k)),
-        "Standard QAOA": (qaoa.standard_qaoa_circuit(standard_angles, p, distances, k),) * 2,
     }
 
 
-def sweep(distances, k, p, gm_angles, standard_angles, progress=None):
+def circuit_parts(name, distances, k, p, gm_angles):
+    """[(part, how many times it appears)] that together make up one circuit.
+
+    For circuits too large to compile whole (k = 4: Grover has 41 iterations, and
+    GM-QAOA contains it 5 times, about 1.3 million two-qubit gates on FakeFez), each
+    repeated part is compiled once and counted as often as it appears. U-dagger has
+    the same gates as U, so it counts as U.
+    """
+    n, total, r = k * k, grover.total_qubits(k), grover.grover_iterations(k)
+    h_layer = QuantumCircuit(total)
+    h_layer.h(range(n))
+    iteration = grover.validity_oracle(k).compose(grover.diffuser(n), qubits=range(n))
+    measure = QuantumCircuit(total, n)
+    measure.measure(range(n), range(n))
+    if name == "Grover":
+        return [(h_layer, 1), (iteration, r), (measure, 1)]
+    cost = QuantumCircuit(total)
+    cost.compose(qaoa.cost_layer(gm_angles[0], distances, k), qubits=range(n), inplace=True)
+    zero_phase = QuantumCircuit(total)  # the mixer's phase on |0...0>
+    zero_phase.x(range(n))
+    zero_phase.mcp(-gm_angles[p], list(range(n - 1)), n - 1)
+    zero_phase.x(range(n))
+    uses = 2 * p + 1  # U at the start, then U-dagger and U in every mixer
+    return [(h_layer, uses), (iteration, r * uses), (cost, p), (zero_phase, p),
+            (measure, 1)]
+
+
+def _compiled_parts(parts):
+    """Compile each part once. Returns (cost, survival function)."""
+    compiled = [(transpile(part, fake_fez(), optimization_level=1, seed_transpiler=SEED), m)
+                for part, m in parts]
+    cost = {"two_qubit": 0, "one_qubit": 0, "noisy_one_qubit": 0, "depth": 0}
+    for c, m in compiled:
+        for key, value in gate_counts(c).items():
+            cost[key] += m * value
+
+    def survive(device):
+        if device == IDEAL:
+            return 1.0
+        if device != FEZ:
+            return survival(None, device, cost)
+        return exp(sum(m * log_survival(c) for c, m in compiled))
+
+    return cost, survive
+
+
+def sweep(distances, k, p, gm_angles, progress=None):
     """Run every circuit on every device. Returns a plain dict (it is pickled):
 
     {"levels", "baseline", "circuits": {name: {"method", "cost", "seconds",
                                                "devices": {device: numbers}}}}
-    Devices are IDEAL, each p in LEVELS, and FEZ.
+    Devices are IDEAL, each p in LEVELS, and FEZ. For k = 4 the circuits are too
+    large to compile whole: their gate counts come from compiled parts
+    (circuit_parts) and the method is always "estimated".
     """
     out = {"levels": list(LEVELS), "shots": SHOTS, "baseline": random_baseline(distances, k),
            "fez_error": fez_two_qubit_error(), "circuits": {}}
-    n = k * k
-    for name, (device_circuit, ideal_circuit) in circuits(
-            distances, k, p, gm_angles, standard_angles).items():
+    n, total = k * k, grover.total_qubits(k)
+    whole = total <= FULL_COMPILE_MAX_QUBITS and k <= qaoa.MATRIX_MAX_K
+    pairs = circuits(distances, k, p, gm_angles) if whole else dict.fromkeys(CIRCUITS)
+    for name, pair in pairs.items():
         began = perf_counter()
-        compiled = compile_for_device(device_circuit, n)
-        cost = {**gate_counts(compiled), "qubits": device_circuit.num_qubits}
-        ideal = Statevector(ideal_circuit).probabilities()
-        small = (device_circuit.num_qubits <= SIMULATE_MAX_QUBITS
-                 and cost["two_qubit"] <= SIMULATE_MAX_TWO_QUBIT)
+        if whole:
+            device_circuit, ideal_circuit = pair
+            compiled = compile_for_device(device_circuit, n)
+            cost = {**gate_counts(compiled), "qubits": device_circuit.num_qubits,
+                    "counted": "whole circuit"}
+            ideal = Statevector(ideal_circuit).probabilities()
+            small = (device_circuit.num_qubits <= SIMULATE_MAX_QUBITS
+                     and cost["two_qubit"] <= SIMULATE_MAX_TWO_QUBIT)
+
+            def survive(device, compiled=compiled, cost=cost):
+                return survival(compiled, device, cost)
+        else:
+            compiled, small = None, False
+            cost, survive = _compiled_parts(circuit_parts(name, distances, k, p, gm_angles))
+            cost.update(qubits=total, counted="compiled parts")
+            ideal = (np.abs(grover.grover_state(k)) ** 2 if name == "Grover" else
+                     qaoa.gm_qaoa_probabilities(gm_angles, p, distances, k))
         method = "simulated" if small else "estimated"
         devices = {IDEAL: numbers(ideal, ideal, distances, k)}
         for device in (*LEVELS, FEZ):
@@ -213,7 +282,7 @@ def sweep(distances, k, p, gm_angles, standard_angles, progress=None):
                 probabilities = simulate(compiled, device, n)
                 f = None
             else:
-                f = survival(compiled, device, cost)
+                f = survive(device)
                 probabilities = f * ideal + (1 - f) / 2 ** n
             devices[device] = {**numbers(probabilities, ideal, distances, k), "survival": f}
         out["circuits"][name] = {"method": method, "cost": cost, "devices": devices,
@@ -228,8 +297,7 @@ if __name__ == "__main__":
     names = [data.START, *chosen]
     table, k, layers = data.distance_matrix().loc[names, names], len(chosen), 2
     gm = qaoa.run_gm_qaoa(table, k, layers)
-    standard = qaoa.run_standard_qaoa(table, k, layers)
-    result = sweep(table, k, layers, gm["angles"], standard["angles"],
+    result = sweep(table, k, layers, gm["angles"],
                    progress=lambda text: print(" ", text, flush=True))
     print("random guessing:", result["baseline"])
     for name, c in result["circuits"].items():

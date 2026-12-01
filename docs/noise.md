@@ -1,0 +1,334 @@
+# Stage 3: the quantum circuits on noisy hardware
+
+Code: [`src/quantum/noise.py`](../src/quantum/noise.py)
+
+[grover.md](grover.md) and [qaoa.md](qaoa.md) give the best the algorithms can do on a
+**perfect** quantum computer. This stage asks what happens on **real** hardware, where
+every gate has a small chance of going wrong. It runs the two circuits
+
+| Circuit | What it is |
+|---|---|
+| **Grover** | stage 1 alone: finds valid routes |
+| **GM-QAOA** | Grover, then QAOA with the Grover mixer: the project's quantum answer |
+
+on a range of noisy devices, from ideal to fully random, and on a copy of a real IBM
+chip.
+
+The examples use **k = 2** (Siem Reap, Battambang) and **k = 3** (Siem Reap, Battambang,
+Kampot), with **p = 2** QAOA layers, as in the web app. Every number comes from running
+the code. The charts are drawn by [`make_noise_images.py`](make_noise_images.py); run
+`python docs/make_noise_images.py` to redraw them (about 30 seconds).
+
+---
+
+## Contents
+
+1. [The devices](#1-the-devices)
+2. [From circuit to chip](#2-from-circuit-to-chip)
+3. [Simulated or estimated](#3-simulated-or-estimated)
+4. [What is measured](#4-what-is-measured)
+5. [Results for k = 2](#5-results-for-k--2)
+6. [Results for k = 3](#6-results-for-k--3) (and [k = 4](#6b-results-for-k--4))
+7. [What the results show](#7-what-the-results-show)
+8. [The noise in the web app](#8-the-noise-in-the-web-app)
+9. [Why we built it this way](#9-why-we-built-it-this-way)
+10. [Using the code](#10-using-the-code)
+11. [References](#11-references)
+
+---
+
+## 1. The devices
+
+| Device | Noise |
+|---|---|
+| **Ideal** | none: the exact probabilities (`Statevector`), no shots |
+| **Depolarizing p** | after every `sx`, `x` and `cz` gate, the qubits it touched become completely random with probability p. `rz` has no error: on IBM hardware it is a change of reference frame, not a pulse. p = 1 makes every gate fully random. |
+| **FakeFez** | a copy of IBM's 156-qubit Heron chip (`qiskit_ibm_runtime.fake_provider.FakeFez`), with its own measured noise: an error rate for every gate on every qubit (median `cz` error **0.39%**), T1/T2 relaxation and readout errors |
+
+The depolarizing levels are **p = 0.001, 0.003, 0.01, 0.03, 0.1, 0.5 and 1**
+(`noise.LEVELS`). The best chips today have two-qubit errors of about 0.001 to 0.005.
+
+The QAOA angles are the ones trained **without** noise ([qaoa.md §4](qaoa.md#4-finding-the-angles)).
+They are not trained again for each device (§9).
+
+---
+
+## 2. From circuit to chip
+
+`compile_for_device(circuit, n)`:
+
+1. **Transpile for FakeFez** (`optimization_level=1`, seed 7). Every gate becomes the
+   chip's native gates (`cz`, `rz`, `sx`, `x`), and SWAPs are added where two qubits
+   that are not neighbours on the chip must interact.
+2. **Measure the route qubits in their own order.** After transpiling, logical qubit *i*
+   sits on some physical qubit of the 156. Each **route** qubit is measured into the
+   classical bit with its own number, so a measured bitstring reads exactly like
+   [`grover.encode_route`](grover.md#1-how-a-route-becomes-qubits). Grover's helper
+   qubits are not measured: they end in `|0⟩`.
+
+Each circuit is compiled **once** and reused for every device, so only the noise
+changes between devices.
+
+**Size on FakeFez**, for this document's examples:
+
+| k | Circuit | Qubits | Two-qubit gates | One-qubit gates | Depth | Expected errors per run at p = 0.001 |
+|---|---|---|---|---|---|---|
+| 2 | Grover | 8 | 587 | 2,062 | 1,297 | about 1.7 |
+| 2 | GM-QAOA | 8 | 3,083 | 10,771 | 9,082 | about 9 |
+| 3 | Grover | 15 | 15,038 | 49,778 | 24,103 | about 45 |
+| 3 | GM-QAOA | 15 | **78,432** | 257,641 | 124,451 | about 235 |
+
+The last column counts the noisy gates (`cz`, `sx`, `x`) times p. A run gives the right
+answer only if (almost) no gate fails, so **when it is well above 1, the output is
+random**. This one column predicts most of the results below.
+
+---
+
+## 3. Simulated or estimated
+
+Every result says which method it used.
+
+**Simulated.** The compiled circuit runs in Qiskit Aer (`method="density_matrix"`) with
+the device's noise model, **4,000 shots**, and the outcomes are counted. This is a real
+noisy simulation, gate by gate. It is used when the circuit has at most **10 qubits**
+and at most **30,000** two-qubit gates.
+
+**Estimated.** Larger circuits are too expensive: a density matrix of 15 qubits has
+$2^{15} \times 2^{15}$ entries, about **16 GB**, and every gate passes over all of it.
+Grover and GM-QAOA for k = 3 have 15 qubits (9 route + 6 helpers), so they are
+estimated. A run survives only if no gate fails and no qubit is misread, which happens
+with probability
+
+$$
+f = \prod_{\text{gates}} (1 - \text{error of that gate})
+$$
+
+(for depolarizing p: $f = (1 - p)^{\text{noisy gates}}$; for FakeFez: the measured error
+of each gate on its own qubits). Otherwise the run gives a random bitstring:
+
+$$
+P(x) = f \cdot P_\text{ideal}(x) + (1 - f) \cdot \frac{1}{2^{k^2}}
+$$
+
+This is the global depolarizing approximation, the same estimate as in quantum_project.
+It ignores T1/T2 relaxation, so for FakeFez it is, if anything, optimistic. For these
+circuits it hardly matters: f is $2 \times 10^{-20}$ for k = 3 Grover at p = 0.001 and
+$9 \times 10^{-24}$ on FakeFez, so the estimate is random guessing either way.
+
+**k = 4: compiled part by part.** For 4 provinces the circuits are too large even to
+compile whole: Grover has 41 iterations, and GM-QAOA contains Grover 5 times. So
+`circuit_parts` compiles each repeated part once (the H layer, one Grover iteration, one
+cost layer, the mixer's phase on `|0…0⟩`, the measurement) and counts it as often as it
+appears; U† has the same gates as U. The survival chance f is the product over the parts.
+The counts are approximate, because the compiler routes each part on its own, but
+nowhere near enough to matter: f is 0 to machine precision on every noisy device.
+
+---
+
+## 4. What is measured
+
+For each circuit on each device (`numbers`):
+
+| Number | Meaning |
+|---|---|
+| **P(valid)** | chance of measuring a real route |
+| **P(optimal)** | chance of measuring the shortest tour (the "shortest tour" in the charts) |
+| **Approximation ratio** | shortest km ÷ average km of the valid routes measured (1 is perfect) |
+| **Most likely tour** | the tour measured most often, and its km. If every tour is equally likely ("tie"), there is no favourite. |
+| **Distance from ideal** | ½ Σ \|P(x) − P_ideal(x)\|: 0 = the ideal output, 1 = completely different |
+
+**Random guessing** is where every curve should end at p = 1:
+
+| | k = 2 | k = 3 |
+|---|---|---|
+| P(valid) = k! / 2^(k²) | 2/16 = 12.5% | 6/512 = 1.17% |
+| P(optimal) | 2/16 = 12.5% (both routes are one tour) | 2/512 = 0.39% |
+
+**Checks:** at p = 0 every circuit gives exactly its ideal numbers from
+[grover.md](grover.md) and [qaoa.md](qaoa.md); at p = 1 every simulated curve lands on
+random guessing (12.4–12.6% for k = 2, from 4,000 shots); and the curves fall as p
+rises (small bumps are shot noise).
+
+---
+
+## 5. Results for k = 2
+
+With 4 route qubits (8 with Grover's helpers), both circuits are small enough to simulate, so this example shows
+the whole change from "works" to "random".
+
+![Chance of a valid route against noise, k = 2](images/noise/k2_p_valid.png)
+
+| Device | Grover: valid | GM-QAOA: shortest |
+|---|---|---|
+| Ideal | 94.5% | **98.6%** |
+| p = 0.001 | 38.4% | 13.9% |
+| p = 0.003 | 15.1% | 12.7% |
+| p = 0.01 | 12.0% | 12.6% |
+| p = 0.03 | 12.4% | 12.6% |
+| p = 0.1 … 1 | 12.4% | 12.6% |
+| **FakeFez** | 21.8% | 12.4% |
+| random guessing | 12.5% | 12.5% |
+
+(For k = 2 both routes are one tour, so "shortest" and "valid" are the same number.)
+
+- **GM-QAOA is the best without noise and the first to fail.** At p = 0.001 its 3,083
+  two-qubit gates (and 5,794 noisy one-qubit gates) already expect about 9 errors per run.
+- **Grover alone holds on a little longer.** It has about a fifth of GM-QAOA's gates
+  (about 1.7 errors per run at p = 0.001), so it keeps 38.4% there and 21.8% on FakeFez.
+- **FakeFez sits between p = 0.001 and p = 0.003**, which matches its median `cz` error
+  of 0.39%.
+
+---
+
+## 6. Results for k = 3
+
+![Chance of the shortest tour against noise, k = 3](images/noise/k3_p_optimal.png)
+
+| Device | Grover: valid | GM-QAOA: shortest |
+|---|---|---|
+| Ideal | 99.7% | **95.0%** |
+| p = 0.001 … 1 | 1.17% | 0.39% |
+| **FakeFez** | 1.17% | 0.39% |
+| random guessing | 1.17% | 0.39% |
+| method | estimated | estimated |
+
+![Chance of a valid route against noise, k = 3](images/noise/k3_p_valid.png)
+
+- **Grover and GM-QAOA are random at the very first noise level.** With 15,038 and 78,432
+  two-qubit gates, they expect about 45 and 235 errors per run at p = 0.001. Their output
+  equals random guessing, on FakeFez too.
+
+---
+
+## 6b. Results for k = 4
+
+Siem Reap, Battambang, Kampot, Kampong Cham, p = 2. Both circuits have 24 qubits (16
+route + 8 helpers), counted from compiled parts (§3):
+
+| Circuit | Two-qubit gates on FakeFez | Ideal | p = 0.001 … 1 and FakeFez | Random guessing |
+|---|---|---|---|---|
+| Grover (valid route) | about 266,000 | 99.97% | 0.037% | 24 / 65,536 = 0.037% |
+| GM-QAOA (shortest tour) | about 1,340,000 | 27.9% | 0.003% | 2 / 65,536 = 0.003% |
+
+Every noisy device gives random guessing. A run of GM-QAOA expects about 4,000 gate
+errors at p = 0.001.
+
+---
+
+## 7. What the results show
+
+- **A quantum answer survives only while the expected number of gate errors per run is
+  below about 1.** The circuit size, not the algorithm's cleverness, decides what works
+  on today's hardware.
+- **GM-QAOA wins without noise and loses with it.** Grover's state is what makes it
+  accurate, and Grover's circuit, applied 2p + 1 = 5 times, is what makes it large.
+- **Grover-style algorithms need error-corrected quantum computers.** Already for 3
+  provinces, Grover alone needs 15,038 two-qubit gates on FakeFez, and for 4 provinces
+  about 266,000. Error-corrected
+  machines would make each logical gate far more reliable, at the cost of many physical
+  qubits per logical qubit.
+
+---
+
+## 8. The noise in the web app
+
+- **Sidebar, "Quantum device":** Ideal, Depolarizing gate noise (with a slider for p) or
+  FakeFez. A coloured badge shows the device on the quantum tabs (green ideal, orange
+  depolarizing, red FakeFez).
+- **Background job.** After Grover then QAOA, the worker process runs
+  `quantum_job.compute_noise`: `noise.sweep` runs every
+  circuit on every device and saves the result (about 15 seconds). Choosing a device
+  then only picks numbers that are already there, so switching is instant.
+- **Grover then QAOA tab:** with a noisy device, an "On <device>" section comes first:
+  the chance of a valid route and of the shortest tour, each with its change against
+  ideal; the most likely tour; and a chart of each tour's probability, ideal next to the
+  device. A red box says when noise has erased the result (shortest tour below twice
+  random guessing).
+- **No separate noise tab.** The full sweep (every noise level, the charts and tables of
+  this document) is in the docs only; the app shows the chosen device's result in the
+  "Grover then QAOA" tab and in the Compare tab.
+- **Compare tab:** every classical and quantum algorithm in one table (answer, km, how
+  sure, work done, time, how the work grows, qubits, two-qubit gates on FakeFez) and a
+  chart of each algorithm's chance of getting the shortest route: 100% or 0% for the
+  classical algorithms (they give the same answer on every run), the chance per
+  measurement for Grover and Grover then QAOA, and a dashed line for random guessing.
+  With a noisy device it adds a row, "… on <device>", drawn in grey when noise made
+  the answer random. Below it, a log-scale chart of how each algorithm's work grows
+  with the number of provinces ([compare.md](compare.md)).
+
+---
+
+## 9. Why we built it this way
+
+### One compiled circuit, many devices
+
+The circuit is transpiled once and only the noise model changes, so every difference
+between devices comes from the noise. Fixed seeds (transpiler and simulator) make every
+run give the same numbers.
+
+### Depolarizing noise with one p for every gate
+
+One number is easy to read as "how good must the hardware be?". Using the same p for
+one- and two-qubit gates is harsh (real one-qubit gates are about 10× better), but it
+keeps the sweep simple, and FakeFez provides the realistic mixture of errors.
+
+### `rz` without error
+
+On IBM hardware `rz` is done in software, by changing the reference frame of later
+pulses, so it has no error of its own.
+
+### Density matrix, not shots of state vectors
+
+A density matrix includes the noise exactly and is computed once; the 4,000 shots are
+then cheap samples from it. Simulating state vectors with random errors would need one
+full run per shot. The density matrix limits the method to about 10 qubits (§3).
+
+### An estimate for larger circuits
+
+Grover's helper qubits make the k = 3 circuits 15 qubits wide, too large for a density
+matrix on a laptop. For circuits this size the estimate is not a weakness: f is below
+$10^{-19}$ at every noise level and on FakeFez, so a full simulation would also give
+random guessing.
+
+### QAOA angles not trained again under noise
+
+Training under noise would need about 800 noisy simulations per device level, many hours
+for k = 3. Using the noiseless angles answers the question that matters here: does the
+circuit that works on a perfect machine still work on a noisy one? It is a known
+limitation, but a small one here: no choice of angles can help a circuit whose output is
+already random, and that is the case for GM-QAOA on every realistic device.
+
+---
+
+## 10. Using the code
+
+```python
+from src import data
+from src.quantum import noise, qaoa
+
+names = [data.START, "Siem Reap", "Battambang"]
+table, k, p = data.distance_matrix().loc[names, names], 2, 2
+
+gm = qaoa.run_gm_qaoa(table, k, p)
+sweep = noise.sweep(table, k, p, gm["angles"])
+
+sweep["baseline"]                                         # random guessing
+c = sweep["circuits"]["GM-QAOA"]
+c["method"], c["cost"]["two_qubit"]                       # ('simulated', 3083)
+c["devices"][noise.IDEAL]["p_optimal"]                    # 0.986...
+c["devices"][0.001]["p_optimal"]                          # 0.139...
+c["devices"][noise.FEZ]["p_optimal"]                      # 0.124...
+```
+
+`python -m src.quantum.noise` runs the sweep for k = 2 (Battambang, Siem Reap) and
+prints every number.
+
+---
+
+## 11. References
+
+- IBM Quantum, *Qiskit Aer noise models* and *fake backends*
+  (`qiskit_aer.noise`, `qiskit_ibm_runtime.fake_provider`).
+- M. A. Nielsen and I. L. Chuang, *Quantum Computation and Quantum Information*,
+  Cambridge University Press, chapter 8 (quantum noise and depolarizing channels).
+- J. Preskill, "Quantum Computing in the NISQ era and beyond", *Quantum* 2:79, 2018.

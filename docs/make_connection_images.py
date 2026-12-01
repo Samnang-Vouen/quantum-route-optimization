@@ -1,7 +1,8 @@
-"""Draw the probability charts used in docs/grover_qaoa_connection.md.
+"""Draw the whole-circuit picture and the probability charts used in
+docs/grover_qaoa_connection.md.
 
 Runs the real pipeline (Grover, then GM-QAOA with p = 2) for the docs' example, which
-takes about 1.5 minutes, and draws the charts with src/quantum/figures.py. Run from the
+takes about 15 seconds, and draws the charts with src/quantum/figures.py. Run from the
 project root:
 
     python docs/make_connection_images.py
@@ -30,6 +31,9 @@ def main():
     tour_km = [lengths[o] for o in grover.unique_tours(K)]
     order = sorted(range(len(tour_km)), key=lambda j: tour_km[j])
     labels = {j: f"{chr(65 + n)} · {tour_km[j]:,.0f} km" for n, j in enumerate(order)}
+
+    _, _, figure = figures.whole_circuit(table, K, P)
+    (OUT / "whole_circuit.png").write_bytes(figures.png(figure))
 
     chart = figures.stages_chart(frames, order, labels, "Probability of each tour, through both stages")
     (OUT / "stages.png").write_bytes(figures.png(chart))

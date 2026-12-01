@@ -23,7 +23,6 @@ FILES = {  # picture key -> file name used in docs/qaoa.md
     "cost_single": "cost_layer_single",
     "cost_distance": "cost_layer_distance",
     "cost_penalty": "cost_layer_penalty",
-    "standard_overview": "standard_qaoa_overview",
 }
 
 
