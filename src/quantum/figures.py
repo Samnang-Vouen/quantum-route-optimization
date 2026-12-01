@@ -5,7 +5,6 @@ web app and saved for the docs and the report. Nothing here changes an algorithm
 the circuits are the real ones from grover.py and qaoa.py, only drawn.
 """
 from io import BytesIO
-from itertools import permutations
 
 import matplotlib
 
@@ -73,53 +72,51 @@ def _rounded(circuit, parameter, places=1):
     return out
 
 
-def oracle_blocks(k):
-    """Split the real oracle into [(order, circuit)], one block per route, in order.
-
-    Each block is: X on the qubits that are 0 in the route, the MCZ, the same X again.
-    """
-    oracle = grover.validity_oracle(k)
-    steps, at, blocks = list(oracle.data), 0, []
-    for order in permutations(range(k)):
-        size = 2 * grover.encode_route(order, k).count("0") + 1
-        block = oracle.copy_empty_like()
-        for step in steps[at:at + size]:
-            block.append(step)
-        blocks.append((order, block))
-        at += size
-    assert at == len(steps), "the oracle no longer has one X-MCZ-X block per route"
-    return blocks
+def _oracle_labelled(k):
+    """The real oracle with a labelled barrier before each part (pictures only)."""
+    n, total = k * k, grover.total_qubits(k)
+    names = [f"row {i + 1}" for i in range(k)] + [f"stop {t + 1}" for t in range(k)]
+    checks = [grover.line_check(line, n + h, total) for h, line in enumerate(grover.lines(k))]
+    flags = list(range(n, total))
+    qc = QuantumCircuit(total)
+    for name, check in zip(names, checks):
+        qc.barrier(label=name)
+        qc.compose(check, inplace=True)
+    qc.barrier(label="all lines fine?")
+    qc.mcp(3.141592653589793, flags[:-1], flags[-1])
+    qc.barrier(label="reset helpers")
+    for check in reversed(checks):
+        qc.compose(check, inplace=True)
+    return qc
 
 
 # ---- circuits -----------------------------------------------------------------
 
 def grover_circuits(k):
     """Return [(key, title, figure)], the Grover circuit for k provinces."""
-    n, iterations = k * k, grover.grover_iterations(k)
-    blocks = oracle_blocks(k)
+    n, total, iterations = k * k, grover.total_qubits(k), grover.grover_iterations(k)
+    helpers = grover.helper_qubits(k)
 
-    # Barriers only separate the blocks in the picture; the real oracle has none.
-    labelled = QuantumCircuit(n)
-    for order, block in blocks:
-        labelled.barrier(label="".join(map(str, order)))
-        labelled.compose(block, inplace=True)
-
-    iteration = QuantumCircuit(n)
-    iteration.append(grover.validity_oracle(k).to_gate(label="   Oracle   "), range(n))
+    iteration = QuantumCircuit(total)
+    iteration.append(grover.validity_oracle(k).to_gate(label="   Oracle   "), range(total))
     iteration.append(grover.diffuser(n).to_gate(label="   Diffuser   "), range(n))
-    overview = QuantumCircuit(n)
+    overview = QuantumCircuit(total)
     overview.h(range(n))
     for it in range(1, iterations + 1):
-        overview.append(iteration.to_gate(label=f"  Iteration {it}  "), range(n))
+        overview.append(iteration.to_gate(label=f"  Iteration {it}  "), range(total))
 
-    first_order, first_block = blocks[0]
+    first_line = grover.line_check(grover.lines(k)[0], n, total)
     return [
-        ("overview", f"Whole circuit: H on every qubit, then {iterations} iteration"
-         f"{'s' if iterations != 1 else ''}", _draw(overview, fold=-1)),
-        ("iteration", "One iteration: the oracle, then the diffuser", _draw(iteration)),
-        ("oracle", f"Oracle: one block per valid route ({k}! = {len(blocks)}), labelled with "
-         "the route it marks", _draw(labelled, fold=-1)),
-        ("oracle_block", f"One oracle block: marks the route {first_order}", _draw(first_block)),
+        ("overview", f"Whole circuit: H on the {n} route qubits, then {iterations} iteration"
+         f"{'s' if iterations != 1 else ''}. Qubits {n}–{total - 1} are the {helpers} helpers",
+         _draw(overview, fold=-1)),
+        ("iteration", "One iteration: the oracle, then the diffuser (route qubits only)",
+         _draw(iteration)),
+        ("oracle", f"Oracle: check each of the {k} rows and {k} stops into a helper, flip the "
+         "sign when all helpers are 1, then reset the helpers", _draw(_oracle_labelled(k), fold=-1)),
+        ("oracle_block", f"One check: helper {n} becomes 1 when exactly one of qubits "
+         f"{', '.join(map(str, grover.lines(k)[0]))} (province 1 at each stop) is 1. Open "
+         "circles mean 'is 0'", _draw(first_line)),
         ("diffuser", "Diffuser: reflects every amplitude about the average", _draw(grover.diffuser(n))),
     ]
 
@@ -129,27 +126,27 @@ def qaoa_circuits(distances, k, p):
 
     distances: (k+1) x (k+1) table in km, the start first, as in qaoa.py.
     """
-    n = k * k
+    n, total = k * k, grover.total_qubits(k)
     gammas = [Parameter(f"γ{i}") for i in range(1, p + 1)]
     betas = [Parameter(f"β{i}") for i in range(1, p + 1)]
 
     # The Grover circuit as one box called U, so the mixer's structure is visible.
     grover_circuit = grover.grover_valid_routes(k)[0]
-    U = QuantumCircuit(n, name="U")
-    U.append(grover_circuit.to_gate(label="U"), range(n))
+    U = QuantumCircuit(total, name="U")
+    U.append(grover_circuit.to_gate(label="U"), range(total))
     grover_name = U.data[0].operation.name
 
-    gm = QuantumCircuit(n)
-    gm.append(_box(grover_circuit, "  U  "), range(n))
+    gm = QuantumCircuit(total)
+    gm.append(_box(grover_circuit, "  U  "), range(total))
     standard = QuantumCircuit(n)
     standard.h(range(n))
     for gamma, beta in zip(gammas, betas):
         gm.append(_box(qaoa.cost_layer(gamma, distances, k), f"Cost({gamma.name})"), range(n))
-        gm.append(_box(qaoa.grover_mixer(beta, U), f"Mixer({beta.name})"), range(n))
+        gm.append(_box(qaoa.grover_mixer(beta, U, k), f"Mixer({beta.name})"), range(total))
         standard.append(_box(qaoa.cost_layer(gamma, distances, k), f"Cost({gamma.name})"), range(n))
         standard.rx(2 * beta, range(n))
 
-    mixer = _relabel(qaoa.grover_mixer(betas[0], U),
+    mixer = _relabel(qaoa.grover_mixer(betas[0], U, k),
                      {grover_name: "   U   ", f"{grover_name}_dg": "   U†   "})
 
     # The cost layer in three groups, because all its gates in one picture are
@@ -286,4 +283,58 @@ def stages_chart(frames, order, labels, title):
     legend = axes[1].legend(loc="center right", frameon=False, fontsize=9)
     for text in legend.get_texts():
         text.set_color(INK_SECONDARY)
+    return figure
+
+
+# ---- noise chart ----------------------------------------------------------------
+
+def noise_chart(levels, series, baseline, title, fez=None):
+    """Return one number (a probability) against the depolarizing noise level p.
+
+    levels: the p values, without 0. series: {circuit: [ideal, value at each level]},
+    at most 3, coloured in a fixed order. baseline: what random guessing gives, drawn
+    as a dashed grey line. fez: optional (x, {circuit: value}): FakeFez, drawn as one
+    diamond per circuit at its typical two-qubit error x.
+    """
+    if len(series) > len(SERIES):
+        raise ValueError(f"at most {len(SERIES)} series")
+    xs = [0, *levels]
+    figure, ax = plt.subplots(figsize=(7.5, 4.2))
+    figure.patch.set_facecolor(SURFACE)
+    ax.set_facecolor(SURFACE)
+    ax.set_xscale("symlog", linthresh=0.001)  # shows p = 0 next to 0.001 ... 1
+    ax.axhline(100 * baseline, color=MUTED, linewidth=1.5, linestyle=(0, (4, 3)), zorder=1)
+    ax.annotate("random guessing", (xs[-1], 100 * baseline), xytext=(0, 5),
+                textcoords="offset points", ha="right", va="bottom", fontsize=9, color=MUTED)
+    for slot, (name, values) in enumerate(series.items()):
+        ax.plot(xs, [100 * v for v in values], color=SERIES[slot], linewidth=2, marker="o",
+                markersize=5, label=name, zorder=3)
+        ax.annotate(f"{100 * values[0]:.0f}%", (0, 100 * values[0]), xytext=(-8, 0),
+                    textcoords="offset points", ha="right", va="center", fontsize=9,
+                    color=SERIES[slot])
+        if fez:
+            x, at = fez
+            ax.plot([x], [100 * at[name]], marker="D", markersize=8, color=SERIES[slot],
+                    markeredgecolor=INK, markeredgewidth=1, linestyle="none", zorder=4)
+    if fez:
+        x, at = fez
+        ax.annotate("FakeFez", (x, max(100 * v for v in at.values())), xytext=(0, 9),
+                    textcoords="offset points", ha="center", fontsize=9, color=INK)
+    ax.set_xlim(-0.0004, 1.4)
+    ax.set_xticks(xs, ["0\n(ideal)", *[f"{p:g}" for p in levels]], fontsize=9, color=MUTED)
+    ax.set_xlabel("Error per gate, p", fontsize=9, color=INK_SECONDARY)
+    ax.set_ylim(0, 105)
+    ax.set_yticks([0, 25, 50, 75, 100], ["0%", "25%", "50%", "75%", "100%"], fontsize=9,
+                  color=MUTED)
+    ax.grid(axis="y", color=GRID, linewidth=0.8, zorder=0)
+    ax.tick_params(length=0)
+    for side in ("top", "right"):
+        ax.spines[side].set_visible(False)
+    for side in ("left", "bottom"):
+        ax.spines[side].set_color(BASELINE)
+    ax.set_title(title, loc="left", fontsize=11, color=INK, pad=12)
+    legend = ax.legend(loc="upper right", frameon=False, fontsize=9)
+    for text in legend.get_texts():
+        text.set_color(INK_SECONDARY)
+    figure.tight_layout()
     return figure

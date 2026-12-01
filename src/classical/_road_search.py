@@ -50,8 +50,8 @@ def _road_path(algorithm, start, end, graph, use_guess, record_frames):
     if graph is None:
         graph = data.build_road_graph()
     roads = graph.to_undirected() if graph.is_directed() else graph
-    source, goal = (data.nearest_node(roads, *provinces.loc[n, ["lat", "lon"]])[0]
-                    for n in (start, end))
+    (source, gap_start), (goal, gap_end) = (
+        data.nearest_node(roads, *provinces.loc[n, ["lat", "lon"]]) for n in (start, end))
 
     began = perf_counter()
     guess = _straight_line_to(roads, goal) if use_guess else {}
@@ -60,7 +60,10 @@ def _road_path(algorithm, start, end, graph, use_guess, record_frames):
     frames = []
     if record_frames:
         frames = _search_frames(algorithm, roads, goal, settled, came_from, distance)
-    return RouteResult(algorithm, [start, end], distance[goal] / 1000, len(settled),
+    # Plus the short straight gaps between each capital and its nearest road point, as
+    # in data.road_distances, so this matches the distance table.
+    km = distance[goal] / 1000 + gap_start + gap_end
+    return RouteResult(algorithm, [start, end], km, len(settled),
                        (perf_counter() - began) * 1000, frames).to_dict()
 
 

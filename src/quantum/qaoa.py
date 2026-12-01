@@ -10,11 +10,10 @@ from time import perf_counter
 
 import numpy as np
 import pandas as pd
-from qiskit import QuantumCircuit, transpile
+from qiskit import QuantumCircuit
 from qiskit.circuit import ParameterVector
 from qiskit.circuit.library import UnitaryGate
 from qiskit.quantum_info import Statevector
-from qiskit_aer import AerSimulator
 from scipy.optimize import minimize
 
 from src.quantum import grover
@@ -47,14 +46,16 @@ def route_lengths(distances, k):
 
 
 def _scale(distances, k):
-    """Return (best km, gap km, worst km).
+    """Return (unit km, bound km), from the distance table alone.
 
-    The gap is from the best tour to the next one that is really longer, so
-    tied tours do not make it zero.
+    unit is the longest single leg; costs are in units of it. bound = (k + 1) legs
+    of that length, more than any round trip can be. Neither needs the routes, so
+    no answer leaks into the cost: QAOA finds the right size of gamma itself (the
+    optimiser searches gamma on a log scale).
     """
-    km = sorted(route_lengths(distances, k).values())
-    longer = [v - km[0] for v in km if v - km[0] > TIE_KM]
-    return km[0], (longer[0] if longer else 1.0), km[-1]
+    _, D = _matrix(distances, k)
+    unit = float(D.max()) or 1.0
+    return unit, (k + 1) * unit
 
 
 def cost_terms(distances, k):
@@ -62,12 +63,12 @@ def cost_terms(distances, k):
 
         cost(x) = constant + sum linear[q] x_q + sum quadratic[q, r] x_q x_r
 
-    The best tour costs 0 and the next longer one costs 1. Every row and column
-    that does not hold exactly one 1 adds a penalty, which puts every invalid
-    bitstring above every valid route.
+    A valid route costs its length in units of the longest leg. Every row and
+    column that does not hold exactly one 1 adds a penalty, which puts every
+    invalid bitstring above every valid route.
     """
     _, D = _matrix(distances, k)
-    best, gap, worst = _scale(distances, k)
+    unit, bound = _scale(distances, k)
     constant, linear, quadratic = 0.0, {}, {}
 
     def q(i, t):
@@ -90,34 +91,41 @@ def cost_terms(distances, k):
                     add(q(i, t), q(j, t + 1), D[i + 1, j + 1])
 
     # penalty * (1 - sum of x)^2 for each row and column. A wrong bitstring breaks
-    # at least two of them, so it costs at least worst + 2 * gap.
-    penalty = worst / 2 + gap
-    rows = [[q(i, t) for t in range(k)] for i in range(k)]
-    columns = [[q(i, t) for i in range(k)] for t in range(k)]
-    for line in rows + columns:
+    # at least two of them and the distance terms are never negative, so it costs at
+    # least bound + 2 units: more than any round trip.
+    penalty = bound / 2 + unit
+    for line in grover.lines(k):
         constant += penalty
         for a in line:
             add(a, a, -penalty)
         for a, b in combinations(line, 2):
             add(a, b, 2 * penalty)
 
-    return ((constant - best) / gap,
-            {a: v / gap for a, v in linear.items()},
-            {ab: v / gap for ab, v in quadratic.items()})
+    return (constant / unit,
+            {a: v / unit for a, v in linear.items()},
+            {ab: v / unit for ab, v in quadratic.items()})
 
 
 def outcome_costs(distances, k):
-    """Return the scaled cost that the optimiser uses for each measured bitstring.
+    """Return the scaled cost of every bitstring, as the optimiser scores a shot.
 
-    Invalid bitstrings all get one cost, 1 above the worst tour. The penalties in
-    cost_terms are much larger, and a few leaked bitstrings would then hide the
-    differences between tours.
+    Each bitstring is scored on its own, the way a measured shot would be: the cost
+    polynomial for a valid route (its length in units), and one fixed cost, 1 above
+    the bound, for an invalid bitstring. The penalties in cost_terms are much
+    larger, and a few leaked bitstrings would then hide the differences between
+    tours. The routes are never listed.
     """
-    best, gap, worst = _scale(distances, k)
-    costs = np.full(2 ** (k * k), (worst - best) / gap + 1.0)
-    for order, km in route_lengths(distances, k).items():
-        costs[int(grover.encode_route(order, k), 2)] = (km - best) / gap
-    return costs
+    constant, linear, quadratic = cost_terms(distances, k)
+    unit, bound = _scale(distances, k)
+    n = k * k
+    x = np.arange(2 ** n)
+    bits = (x[:, None] >> np.arange(n)) & 1
+    costs = np.full(2 ** n, constant)
+    for a, v in linear.items():
+        costs += v * bits[:, a]
+    for (a, b), v in quadratic.items():
+        costs += v * bits[:, a] * bits[:, b]
+    return np.where(grover.valid_mask(k), costs, bound / unit + 1.0)
 
 
 # ---- circuits ---------------------------------------------------------------
@@ -134,19 +142,22 @@ def cost_layer(gamma, distances, k):
     return qc
 
 
-def grover_mixer(beta, U):
+def grover_mixer(beta, U, k):
     """Return U^dagger, then the phase exp(-i * beta) on |0...0> only, then U.
 
-    This equals I - (1 - exp(-i*beta)) |psi0><psi0| with |psi0> = U|0...0>. It
-    only ever adds a multiple of |psi0>, so it cannot leave the valid routes
-    that |psi0> is made of.
+    This equals I - (1 - exp(-i*beta)) |psi0><psi0| with |psi0> = U|0...0>: it only
+    ever adds a multiple of |psi0>. |psi0> is Grover's state, which is almost only
+    valid routes (99.7% for 3 provinces, 94.5% for 2), so the mixer keeps the state
+    almost entirely inside the valid routes; the small invalid part of |psi0> comes
+    along. U may include Grover's helper qubits. They are |0> before U and after
+    U^dagger, so the phase only needs to look at the k*k route qubits.
     """
-    n = U.num_qubits
-    qc = QuantumCircuit(n, name="Grover mixer")
+    n = k * k
+    qc = QuantumCircuit(U.num_qubits, name="Grover mixer")
     qc.compose(U.inverse(), inplace=True)
     # Phase exp(-i * beta) on |0...0> only, the only place where beta acts. X turns
     # |0...0> into |1...1>, the multi-controlled phase acts on |1...1> alone, and X
-    # turns it back (the same trick as the Grover oracle).
+    # turns it back.
     qc.x(range(n))
     qc.mcp(-beta, list(range(n - 1)), n - 1)
     qc.x(range(n))
@@ -155,12 +166,16 @@ def grover_mixer(beta, U):
 
 
 def gm_qaoa_circuit(params, p, U, distances, k):
-    """Return U, then p rounds of cost layer and Grover mixer. Not measured."""
-    qc = QuantumCircuit(k * k, name="GM-QAOA")
+    """Return U, then p rounds of cost layer and Grover mixer. Not measured.
+
+    U is Grover's circuit (route qubits, then helpers) or route_gate(k); the result
+    has as many qubits as U, and the route qubits come first.
+    """
+    qc = QuantumCircuit(U.num_qubits, name="GM-QAOA")
     qc.compose(U, inplace=True)
     for layer in range(p):
-        qc.compose(cost_layer(params[layer], distances, k), inplace=True)
-        qc.compose(grover_mixer(params[p + layer], U), inplace=True)
+        qc.compose(cost_layer(params[layer], distances, k), qubits=range(k * k), inplace=True)
+        qc.compose(grover_mixer(params[p + layer], U, k), inplace=True)
     return qc
 
 
@@ -195,20 +210,36 @@ def measure(probabilities, distances, k):
     }, prob
 
 
+STARTS = 20  # random starts of the optimiser
+TRAIN_SHOTS = 1000  # shots per cost evaluation, as on a real device
+GAMMA_RANGE = (0.3, 300)  # gamma starts spread over this range on a log scale
+
+
 def _optimise(algorithm, build, distances, k, p, seed):
-    """Minimise the expected cost with COBYLA from 10 random starts.
+    """Minimise the expected cost with COBYLA from STARTS random starts.
+
+    Like on a real device, the optimiser only sees TRAIN_SHOTS measured shots per
+    evaluation, not the exact probabilities. Gamma is optimised as log(gamma), with
+    starts spread from GAMMA_RANGE[0] to GAMMA_RANGE[1]: the cost unit is the
+    longest leg, so the right size of gamma depends on the trip, and the optimiser
+    has to find it.
 
     evaluations = cost evaluations over all starts. The frames are the
-    improvements made by the best start. The result also holds "angles", the best
-    [gamma_1..gamma_p, beta_1..beta_p], so the same circuit can be rebuilt (for
-    example to run it with noise).
+    improvements made by the best start (their probabilities are exact, for the
+    charts). The result also holds "angles", the best [gamma_1..gamma_p,
+    beta_1..beta_p], so the same circuit can be rebuilt (for example to run it with
+    noise).
     """
     names, _ = _matrix(distances, k)
     began = perf_counter()
     angles = ParameterVector("angle", 2 * p)
     template = build(angles)  # built once, then only the angles change
     costs = outcome_costs(distances, k)
+    shots = np.random.default_rng(seed + 1)
     evaluations = 0
+
+    def real_angles(x):
+        return [float(np.exp(u)) for u in x[:p]] + [float(b) for b in x[p:]]
 
     def run_start(x0):
         improvements = []
@@ -216,18 +247,22 @@ def _optimise(algorithm, build, distances, k, p, seed):
         def expected_cost(x):
             nonlocal evaluations
             evaluations += 1
-            bound = template.assign_parameters(dict(zip(angles, x)))
-            probabilities = Statevector(bound).probabilities()
-            value = float(probabilities @ costs)
+            values = real_angles(x)
+            bound = template.assign_parameters(dict(zip(angles, values)))
+            probabilities = Statevector(bound).probabilities(range(k * k))
+            counts = shots.multinomial(TRAIN_SHOTS, probabilities / probabilities.sum())
+            value = float(counts @ costs) / TRAIN_SHOTS  # what the device's shots say
             if not improvements or value < improvements[-1][0]:
-                improvements.append((value, probabilities, [float(a) for a in x]))
+                improvements.append((value, probabilities, values))
             return value
 
         minimize(expected_cost, x0, method="COBYLA", options={"maxiter": 300})
         return improvements
 
     rng = np.random.default_rng(seed)
-    starts = [run_start(rng.uniform(0, pi, 2 * p)) for _ in range(10)]
+    low, high = np.log(GAMMA_RANGE[0]), np.log(GAMMA_RANGE[1])
+    starts = [run_start(np.concatenate([rng.uniform(low, high, p), rng.uniform(0, pi, p)]))
+              for _ in range(STARTS)]
     improvements = min(starts, key=lambda found: found[-1][0])
 
     frames = []
@@ -245,14 +280,15 @@ def _optimise(algorithm, build, distances, k, p, seed):
     return result
 
 
-def as_one_gate(circuit):
-    """Return the same circuit as a single matrix gate. Much faster to repeat."""
-    backend = AerSimulator(method="unitary")
-    copy = circuit.copy()
-    copy.save_unitary()
-    matrix = backend.run(transpile(copy, backend, optimization_level=0)).result().get_unitary()
-    gate = QuantumCircuit(circuit.num_qubits, name="U")
-    gate.append(UnitaryGate(np.asarray(matrix)), range(circuit.num_qubits))
+def route_gate(k):
+    """Return Grover's circuit as one matrix gate on the k*k route qubits only.
+
+    The same state as the full circuit with its helper qubits (grover.route_unitary
+    is checked against it), but much faster to simulate the 2p+1 times that every
+    cost evaluation needs. A real device runs the full circuit instead.
+    """
+    gate = QuantumCircuit(k * k, name="U")
+    gate.append(UnitaryGate(grover.route_unitary(k), check_input=False), range(k * k))
     return gate
 
 
@@ -264,8 +300,7 @@ def run_gm_qaoa(distances, k, p, seed=7):
     """
     if k > MAX_K:
         raise ValueError(f"k={k} needs U as a 2^{k * k} x 2^{k * k} matrix; use k <= {MAX_K}")
-    circuit, _ = grover.grover_valid_routes(k)
-    U = as_one_gate(circuit)  # it is used 2p+1 times per cost evaluation
+    U = route_gate(k)  # it is used 2p+1 times per cost evaluation
     return _optimise("gm_qaoa", lambda angles: gm_qaoa_circuit(angles, p, U, distances, k),
                      distances, k, p, seed)
 

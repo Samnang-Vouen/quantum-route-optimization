@@ -6,11 +6,17 @@ int(bitstring, 2) is the index in a Statevector.
 An order such as (2, 0, 1) lists the province at each position; Phnom Penh is
 not included.
 
+The k*k route qubits are followed by 2k helper qubits, one per row and one per
+column of the k x k grid. The oracle uses them to check "exactly one 1 in this row /
+column" and always returns them to |0>, so measuring the route qubits alone is
+enough. The oracle never lists the routes: its size grows like k^3, not like k!.
+
 Run ``python -m src.quantum.grover`` to print the circuit cost.
 """
 from itertools import permutations
 from math import factorial, floor, pi, sqrt
 
+import numpy as np
 from qiskit import QuantumCircuit, transpile
 from qiskit_aer import AerSimulator
 
@@ -37,23 +43,94 @@ def decode(bitstring, k):
     return tuple(order) if len(set(order)) == k else None
 
 
+def helper_qubits(k):
+    """Helper qubits used by the oracle: one per row and one per column."""
+    return 2 * k
+
+
+def total_qubits(k):
+    return k * k + helper_qubits(k)
+
+
+def lines(k):
+    """Return the 2k lines of the grid as qubit lists: the k rows (one province, every
+    stop), then the k columns (one stop, every province). A bitstring is a valid route
+    exactly when every line holds exactly one 1."""
+    rows = [[i * k + t for t in range(k)] for i in range(k)]
+    columns = [[i * k + t for i in range(k)] for t in range(k)]
+    return rows + columns
+
+
+def line_check(line, flag, num_qubits):
+    """Return a circuit that flips `flag` when exactly one qubit of `line` is 1.
+
+    One multi-controlled X per qubit of the line: "this one is 1 and the others are 0".
+    At most one of them can fire, so together they compute "exactly one". The circuit
+    is its own inverse, so running it again resets the flag.
+    """
+    qc = QuantumCircuit(num_qubits, name="exactly one")
+    if len(line) == 1:
+        qc.cx(line[0], flag)
+        return qc
+    for j in range(len(line)):
+        # ctrl_state is read right to left: its last character belongs to line[0]
+        state = "".join("1" if m == j else "0" for m in reversed(range(len(line))))
+        qc.mcx(line, flag, ctrl_state=state)
+    return qc
+
+
 def validity_oracle(k):
     """Return a circuit that flips the sign of every valid route and nothing else.
 
-    It uses one multi-controlled Z per valid route, so k! of them. It does not
-    depend on distances.
+    Check each of the 2k lines into its helper qubit, flip the sign when all 2k
+    helpers are 1 (a multi-controlled Z), then run the checks again to reset the
+    helpers to |0>. 2k(2k) + 1 gates, each with at most 2k - 1 controls: it never
+    lists the k! routes and does not depend on distances.
+    """
+    n, total = k * k, total_qubits(k)
+    qc = QuantumCircuit(total, name="validity oracle")
+    checks = [line_check(line, n + h, total) for h, line in enumerate(lines(k))]
+    for check in checks:
+        qc.compose(check, inplace=True)
+    flags = list(range(n, total))
+    qc.mcp(pi, flags[:-1], flags[-1])  # multi-controlled Z: only when every line is fine
+    for check in reversed(checks):
+        qc.compose(check, inplace=True)
+    return qc
+
+
+def valid_mask(k):
+    """Return a boolean array over the 2^(k*k) bitstrings: True for valid routes.
+
+    The same rule as the oracle (every row and column holds exactly one 1), for the
+    fast matrix simulation; it does not list the routes either.
     """
     n = k * k
-    qc = QuantumCircuit(n, name="validity oracle")
-    for order in permutations(range(k)):
-        bits = encode_route(order, k)[::-1]
-        zeros = [q for q in range(n) if bits[q] == "0"]
-        if zeros:
-            qc.x(zeros)  # this route becomes |11...1>
-        qc.mcp(pi, list(range(n - 1)), n - 1)  # multi-controlled Z: flips only |11...1>
-        if zeros:
-            qc.x(zeros)  # undo
-    return qc
+    x = np.arange(2 ** n)
+    bits = ((x[:, None] >> np.arange(n)) & 1).reshape(-1, k, k)  # bits[x, i, t]
+    return (bits.sum(axis=2) == 1).all(axis=1) & (bits.sum(axis=1) == 1).all(axis=1)
+
+
+def route_unitary(k):
+    """Return the Grover circuit's action on the k*k route qubits, as a matrix.
+
+    With the helpers starting (and ending) in |0>, the circuit acts on the route
+    qubits as (D O)^r H, where O flips the sign of valid routes and D = 2|s><s| - I.
+    Simulating this 2^(k*k) matrix is much faster than the circuit with its helpers;
+    tests check that both give the same state.
+    """
+    n, r = k * k, grover_iterations(k)
+    size = 2 ** n
+    hadamard = np.array([[1.0]])
+    for _ in range(n):
+        hadamard = np.kron(hadamard, np.array([[1, 1], [1, -1]]) / sqrt(2))
+    oracle = np.where(valid_mask(k), -1.0, 1.0)
+    s = np.full(size, 1 / sqrt(size))
+    U = hadamard.astype(complex)
+    for _ in range(r):
+        U = oracle[:, None] * U  # O
+        U = 2 * np.outer(s, s @ U) - U  # D = 2|s><s| - I
+    return U
 
 
 def diffuser(n):
@@ -95,16 +172,18 @@ def _frame(label, probability, k):
 def grover_valid_routes(k):
     """Return (circuit, frames).
 
-    The circuit starts from |00...0>, includes the first layer of H gates and is
-    not measured, so QAOA can use it as U. The probabilities in the frames are
-    exact.
+    The circuit has k*k route qubits and then the helper qubits. It starts from
+    |00...0>, includes the first layer of H gates and is not measured, so QAOA can
+    use it as U. The probabilities in the frames are exact, from simulating this
+    circuit (helpers included).
     """
     n, iterations = k * k, grover_iterations(k)
-    one_iteration = validity_oracle(k).compose(diffuser(n))
+    one_iteration = validity_oracle(k).compose(diffuser(n), qubits=range(n))
     orders = list(permutations(range(k)))
+    # The helpers are the high qubits and are back at 0, so a route keeps its index.
     valid_states = [int(encode_route(order, k), 2) for order in orders]
 
-    circuit = QuantumCircuit(n, name="grover")
+    circuit = QuantumCircuit(total_qubits(k), name="grover")
     circuit.h(range(n))
     simulated = circuit.copy()  # the same circuit, plus a snapshot per iteration
     simulated.save_amplitudes_squared(valid_states, label="0")
@@ -144,7 +223,7 @@ def print_cost(k, backend=None):
 
 
 if __name__ == "__main__":
-    from qiskit_ibm_runtime.fake_provider import FakeBrisbane
+    from qiskit_ibm_runtime.fake_provider import FakeFez
 
     print_cost(3)
-    print_cost(3, FakeBrisbane())
+    print_cost(3, FakeFez())

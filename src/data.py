@@ -85,18 +85,20 @@ def nearest_node(graph, lat, lon):
 def road_distances(graph, provinces):
     """Return road distances in km between all provinces, using Dijkstra.
 
-    Roads count as two-way, so the matrix is symmetric. The short gap between
-    each capital and its nearest road point is not included.
+    Roads count as two-way, so the matrix is symmetric. Each capital is joined to
+    its nearest road point; that gap (straight line, at most a few km) is added at
+    both ends, the same as the Dijkstra and A* tabs do.
     """
     roads = graph.to_undirected()
-    snapped = [nearest_node(roads, p.lat, p.lon)[0] for p in provinces.itertuples()]
+    snapped = [nearest_node(roads, p.lat, p.lon) for p in provinces.itertuples()]
     matrix = np.zeros((len(provinces), len(provinces)))
-    for i, source in enumerate(snapped):
+    for i, (source, gap_i) in enumerate(snapped):
         metres = nx.single_source_dijkstra_path_length(roads, source, weight="length")
         for j in range(i + 1, len(snapped)):
-            if snapped[j] not in metres:
+            target, gap_j = snapped[j]
+            if target not in metres:
                 raise ValueError(f"No road from {provinces.index[i]} to {provinces.index[j]}")
-            matrix[i, j] = matrix[j, i] = metres[snapped[j]] / 1000
+            matrix[i, j] = matrix[j, i] = metres[target] / 1000 + gap_i + gap_j
     return pd.DataFrame(matrix, index=provinces.index, columns=provinces.index)
 
 
