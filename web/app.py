@@ -24,7 +24,7 @@ from src.quantum import figures, grover, noise, qaoa  # noqa: E402
 from web import convert, player, quantum_job  # noqa: E402
 
 LAYERS = 2  # QAOA rounds (p)
-SHOW = 625  # height of a player in pixels
+SHOW = 645  # height of the map (the player) in pixels; the left panel matches it
 WEB_DPI = 110  # resolution of the circuit pictures and the chart on the page
 
 # The round-trip solvers: (tab name, player for an animated result, what evaluations
@@ -47,6 +47,37 @@ EXACT = ("brute_force",)  # always finds the shortest round trip
 # provinces.
 ANIMATE = {"brute_force": 7}
 RUN = {"brute_force": 9}
+# The method buttons at the top: each one fills the left panel and the map.
+METHODS = ["Brute force", "Nearest neighbour", "2-opt", "Grover then QAOA", "Compare"]
+ORANGE = "#F97316"
+
+# Page styling. Streamlit gives a container with key="x" the CSS class "st-key-x".
+# The province search floats over the top right of the map.
+LOGO = ROOT / "web" / "assets" / "logo.svg"
+FULL = "calc(100vh - 8.5rem)"  # height of the map and the left panel: the window minus the top
+
+# Page styling. Streamlit gives a container with key="x" the CSS class "st-key-x".
+# The province search floats over the top of the map, across its whole width.
+CSS = f"""
+<style>
+.block-container {{ padding-top: 3.8rem; padding-bottom: 1rem; }}
+.st-key-map_area {{ position: relative; gap: 0; }}
+.st-key-map_area iframe {{ height: {FULL} !important; }}
+.st-key-panel {{ height: {FULL} !important; min-height: {FULL}; max-height: {FULL};
+                 overflow-y: auto; border: 1px solid #FED7AA; border-radius: 20px;
+                 padding: 1rem; }}
+.st-key-search_box {{
+    position: absolute; top: 12px; left: 12px; right: 12px; width: auto !important; z-index: 1000;
+    background: white; border-radius: 999px; padding: 6px 8px 6px 14px;
+    box-shadow: 0 4px 18px rgba(0, 0, 0, 0.15);
+}}
+.st-key-search_box button {{ border-radius: 999px; }}
+.st-key-search_box [data-testid="stForm"] {{ padding: 0; }}
+div[data-testid="stButtonGroup"] button {{ border-radius: 999px; padding: 0.3rem 1.1rem; }}
+.st-key-device_box {{ border: 1px solid #FED7AA; border-radius: 16px; padding: 10px 14px;
+                      background: #FFF7ED; }}
+</style>
+"""
 COMPUTING = "computing"  # the quantum result while it is still being computed
 QUANTUM_CACHE = ROOT / ".cache" / "quantum"  # finished GM-QAOA runs, one file each
 
@@ -308,22 +339,31 @@ def not_run_reason(name, k):
     return f"it would try {factorial(k):,} routes"
 
 
-def round_trip_tab(name, result, names, legs):
-    """Show one round-trip solver: animated, answer only, or why it is not run."""
+def round_trip(name, result, names, legs):
+    """Left panel: how one round-trip solver works and its answer.
+    Returns the player for the map (animated when it has frames), or None."""
     title, animated, count_label, how = ROUND_TRIPS[name]
     k = len(names) - 1
+    st.subheader(title)
+    st.write(how)
     if result is None:
         st.info(f"{title} is not run for {k} provinces: {not_run_reason(name, k)}. "
                 f"It runs for up to {RUN[name]} provinces.")
-    elif result["frames"]:
-        show(animated(result, names, legs))
-    else:
-        st.info(f"{k} provinces need too many steps to animate (up to {ANIMATE[name]} "
-                "provinces are animated), so only the answer is shown.")
-        show(convert.best_route(
-            title, how, result["best_route"], names,
-            [["Route length", convert.km(result["best_cost_km"])],
-             [count_label, f"{result['evaluations']:,}"]], legs))
+        return None
+    c1, c2 = st.columns(2)
+    c1.metric("Route length", convert.km(result["best_cost_km"]))
+    c2.metric(count_label, f"{result['evaluations']:,}")
+    st.write(convert.arrow(result["best_route"]))
+    st.caption(f"Time: {duration(result.get('solve_ms', result['runtime_ms']))}.")
+    if result["frames"]:
+        st.caption("Press ▶ Play on the map to watch it step by step.")
+        return animated(result, names, legs)
+    st.info(f"{k} provinces need too many steps to animate (up to {ANIMATE[name]} "
+            "provinces are animated), so only the answer is shown.")
+    return convert.best_route(
+        title, how, result["best_route"], names,
+        [["Route length", convert.km(result["best_cost_km"])],
+         [count_label, f"{result['evaluations']:,}"]], legs)
 
 
 def shortest_known(solved):
@@ -558,20 +598,24 @@ def one_tour_notice(tours):
                 "same as 'any valid route'. Choose 3 provinces to see QAOA optimise.")
 
 
-def quantum_tab(result, chosen, names, legs, noisy=None):
-    """Show the finished quantum result: the animation, the probabilities, the circuit.
+def quantum_player(result, names, legs, noisy=None):
+    """The map for Grover then QAOA: the animation of the ideal simulator.
 
     noisy: optional (device label, GM-QAOA's numbers on that device): the animation
     then ends on that device instead of the ideal simulator."""
-    one_tour_notice(result["tours"])
     how = ("Grover makes every valid route equally likely, then QAOA moves the "
            "probability to the shortest one. Drawn length and width show probability: "
            "no route is visited before another.")
     if noisy is not None:
         how += (f" The last steps add the noise of {noisy[0]}: the same circuit, measured on "
                 "that device.")
-    show(convert.quantum(result["tours"], result["lengths"], result["frames"], names, how,
-                         legs, noisy))
+    return convert.quantum(result["tours"], result["lengths"], result["frames"], names, how,
+                           legs, noisy)
+
+
+def quantum_details(result, chosen):
+    """Left panel for the finished quantum result: the probabilities and the circuit."""
+    one_tour_notice(result["tours"])
     st.subheader("Probabilities")
     probabilities(result)
     st.subheader("The whole circuit: Grover, then QAOA")
@@ -608,17 +652,35 @@ FEZ_CHOICES = {"Today (as measured)": noise.FEZ, "Errors ÷ 10 (future chip)": "
                "Errors ÷ 100 (future chip)": "FakeFez/100"}
 
 
+def keep(key):
+    """Remember a widget's value under another name. Streamlit forgets a widget's value
+    when it is not drawn (another method is chosen), so it is put back from here."""
+    st.session_state["kept_" + key] = st.session_state[key]
+
+
+def restore(key):
+    if key not in st.session_state and "kept_" + key in st.session_state:
+        st.session_state[key] = st.session_state["kept_" + key]
+
+
 def pick_device():
-    """The sidebar: which device the quantum circuits run on. Returns a noise device key."""
-    with st.sidebar:
-        st.header("Quantum device")
-        kind = DEVICE_KINDS[st.radio("Run the quantum circuits on", list(DEVICE_KINDS))]
+    """The noise box in the left panel: which device the quantum circuits run on.
+    Returns a noise device key."""
+    restore("device_kind")
+    restore("device_p")
+    restore("device_fez")
+    with st.container(key="device_box"):
+        st.markdown("**Quantum device (noise)**")
+        kind = DEVICE_KINDS[st.radio("Run the quantum circuits on", list(DEVICE_KINDS),
+                                     key="device_kind", on_change=keep, args=("device_kind",))]
         p, fez = None, noise.FEZ
         if kind == "ideal":
             st.caption("A perfect quantum computer: no errors.")
         elif kind == "depol":
-            p = st.select_slider("Error per gate, p", options=noise.LEVELS, value=1e-5,
-                                 format_func=lambda x: f"{x:g}")
+            st.session_state.setdefault("device_p", 1e-5)
+            p = st.select_slider("Error per gate, p", options=noise.LEVELS,
+                                 format_func=lambda x: f"{x:g}", key="device_p",
+                                 on_change=keep, args=("device_p",))
             st.caption("After every sx, x and cz gate, the qubits it touched become random with "
                        "probability p. rz has no error: on IBM hardware it is a frame change, not "
                        "a pulse. The best chips today have p around 0.001 to 0.005; smaller p "
@@ -626,7 +688,8 @@ def pick_device():
                        "try p from 0.00001 to 0.001 with 2 provinces, or from 0.000001 to "
                        "0.0001 with 3.")
         else:
-            fez = FEZ_CHOICES[st.radio("Error rates", list(FEZ_CHOICES))]
+            fez = FEZ_CHOICES[st.radio("Error rates", list(FEZ_CHOICES), key="device_fez",
+                                       on_change=keep, args=("device_fez",))]
             st.caption("A copy of IBM's 156-qubit Heron chip: its measured gate errors, T1/T2 "
                        "relaxation and readout errors, and its wiring (qubits only talk to "
                        "neighbours, so the compiler adds extra gates). The future versions "
@@ -659,7 +722,7 @@ def device_section(sweep, device):
                  f"{pct(here_gm['p_optimal'])}, and random guessing gives "
                  f"{pct(base['p_optimal'])}: the measurements are almost random bit patterns. "
                  "This is why Grover-style algorithms need error-corrected quantum computers. "
-                 "The animation further down ends with this noisy result.",
+                 "The map ends with this noisy result.",
                  icon=":material/warning:")
 
     def points(value, ideal):
@@ -721,25 +784,48 @@ def device_section(sweep, device):
 
 
 def main():
+    """The page: method buttons on top, the results on the left, the map on the right.
+    The province search floats over the top right of the map (see CSS) and the play
+    controls are inside the map (player_page)."""
     st.set_page_config(page_title="Quantum Route Optimization", layout="wide")
     start_fork_server()  # before any road work: see WORKERS
-    st.title("Shortest route through Cambodian provinces")
-    device = pick_device()
+    st.markdown(CSS, unsafe_allow_html=True)
+    st.logo(str(LOGO), size="large")  # small logo top left instead of a big title
+    method = st.pills("Method", METHODS, default=METHODS[0], key="method",
+                      label_visibility="collapsed") or METHODS[0]
     options = [p for p in distances().index if p != data.START]
-    # A form, so that nothing is computed while the user is still choosing.
-    with st.form("provinces"):
-        picked = st.multiselect(f"Provinces to visit (start and end: {data.START})", options,
-                                placeholder="Choose one or more provinces")
-        submitted = st.form_submit_button("Find routes", type="primary")
-    st.caption(
-        f"Any number of provinces works. Brute force is animated up to {ANIMATE['brute_force']} "
-        f"provinces and runs up to {RUN['brute_force']}; Grover then QAOA runs up to "
-        f"{qaoa.MAX_K}. Nearest neighbour and 2-opt run for any number.")
+
+    left, right = st.columns([2, 3], gap="large")
+    panel = left.container(key="panel")  # its height is set in CSS: the window height
+    with right, st.container(key="map_area"):
+        with st.container(key="search_box"):
+            # A form, so that nothing is computed while the user is still choosing.
+            with st.form("provinces", border=False):
+                search, go = st.columns([5, 1], vertical_alignment="center")
+                picked = search.multiselect(
+                    f"Provinces to visit (start and end: {data.START})", options,
+                    default=st.session_state.get("chosen", ()), label_visibility="collapsed",
+                    placeholder=f"Search provinces to visit from {data.START}…")
+                submitted = go.form_submit_button("Find routes", type="primary",
+                                                  use_container_width=True)
+        the_map = st.container()  # drawn last, under the search box
+
     if submitted:
         st.session_state.chosen = tuple(p for p in options if p in picked)  # one order per set
     chosen = st.session_state.get("chosen", ())
     if not chosen:
-        st.info("Choose the provinces to visit, then press Find routes.")
+        with panel:
+            st.info("Search for the provinces to visit in the box on the map, then press "
+                    "Find routes.")
+            st.caption(
+                f"Any number of provinces works. Brute force is animated up to "
+                f"{ANIMATE['brute_force']} provinces and runs up to {RUN['brute_force']}; "
+                f"Grover then QAOA runs up to {qaoa.MAX_K}. Nearest neighbour and 2-opt run "
+                "for any number.")
+        with the_map:
+            show(convert.empty_map("Cambodia", "The 25 province capitals. Every trip starts "
+                                   f"and ends in {data.START} (black).",
+                                   list(distances().index), [data.START]))
         return
 
     k = len(chosen)
@@ -749,65 +835,73 @@ def main():
         start_job("noise", chosen, retry=submitted)  # waits in line behind "quantum"
     names = [data.START, *chosen]
     solved, legs = tours(CODE, chosen), road_legs(tuple(names))
-    st.caption(f"Showing {k} province{'s' if k != 1 else ''}: {', '.join(chosen)}. "
-               "Lengths are road distances.")
-
-    tabs = st.tabs(["Brute force", "Nearest neighbour", "2-opt", "Grover then QAOA", "Compare"])
-    for tab, name in zip(tabs[:3], ROUND_TRIPS):
-        with tab:
-            round_trip_tab(name, solved[name], names, legs)
-
     if runs_quantum:
         state, value = job_state("quantum", chosen)
         quantum = {"done": value, "failed": value}.get(state, COMPUTING)
         noise_state, sweep = job_state("noise", chosen)
     else:
         state, quantum, noise_state, sweep = None, None, None, None
-    not_run = (f"Grover then QAOA would need {grover.total_qubits(k)} qubits, so it is not run. "
-               f"Choose at most {qaoa.MAX_K} provinces to see it.")
 
-    def noise_failed():
-        st.error(f"The noise sweep failed ({type(sweep).__name__}: {sweep}). "
-                 "Press Find routes to try again.")
-
-    with tabs[3]:
-        device_badge(device)
-        if not runs_quantum:
-            st.info(not_run)
-        elif state == "done":
-            noisy = None
-            if device != noise.IDEAL:
-                label = noise.device_label(device)
-                st.subheader(f"On {label}")
-                if noise_state == "done":
-                    device_section(sweep, device)
-                    noisy = (label, sweep["circuits"]["GM-QAOA"]["devices"][device])
-                    st.subheader(f"Animation: the ideal circuit, then the noise of {label}")
-                else:
-                    if noise_state == "failed":
-                        noise_failed()
+    map_player = None
+    with panel:
+        st.caption(f"{k} province{'s' if k != 1 else ''}: {', '.join(chosen)}. "
+                   "Lengths are road distances.")
+        if method in ("Brute force", "Nearest neighbour", "2-opt"):
+            name = next(n for n, row in ROUND_TRIPS.items() if row[0] == method)
+            map_player = round_trip(name, solved[name], names, legs)
+        elif method == "Grover then QAOA":
+            st.subheader("Grover then QAOA")
+            device = pick_device()
+            device_badge(device)
+            if not runs_quantum:
+                st.info(f"Grover then QAOA would need {grover.total_qubits(k)} qubits, so it is "
+                        f"not run. Choose at most {qaoa.MAX_K} provinces to see it.")
+            elif state == "done":
+                noisy = None
+                if device != noise.IDEAL:
+                    label = noise.device_label(device)
+                    st.subheader(f"On {label}")
+                    if noise_state == "done":
+                        device_section(sweep, device)
+                        noisy = (label, sweep["circuits"]["GM-QAOA"]["devices"][device])
+                        st.caption(f"The map shows the ideal circuit, then the noise of {label}: "
+                                   "play it to the end to see the noisy result.")
                     else:
-                        wait_for_job("noise", chosen)
-                    st.subheader("Ideal simulator (no noise), until the noise result is ready")
-            quantum_tab(quantum, chosen, names, legs, noisy)
-        elif state == "failed":
-            st.error(f"Grover then QAOA failed ({type(quantum).__name__}: {quantum}). "
-                     "Press Find routes to try again.")
-        else:
-            wait_for_job("quantum", chosen)
-    with tabs[4]:
-        name, best = shortest_known(solved)
-        if best:
-            title, how = "Shortest round trip", f"Found by {ROUND_TRIPS[name][0]}, which is exact."
-        else:  # too many provinces for brute force: the shorter of the two heuristics
-            name = min(("nearest_neighbour", "two_opt"), key=lambda n: solved[n]["best_cost_km"])
-            best = solved[name]
-            title = "Best round trip found"
-            how = (f"Found by {ROUND_TRIPS[name][0]}. With this many provinces brute force does "
-                   "not run, so it may not be the shortest.")
-        show(convert.best_route(title, how, best["best_route"], names,
-                                [["Route length", convert.km(best["best_cost_km"])]], legs))
-        compare_tab(chosen, solved, quantum, sweep if noise_state == "done" else None, device)
+                        if noise_state == "failed":
+                            st.error(f"The noise sweep failed ({type(sweep).__name__}: "
+                                     f"{sweep}). Press Find routes to try again.")
+                        else:
+                            wait_for_job("noise", chosen)
+                        st.caption("The map shows the ideal simulator (no noise) until the "
+                                   "noise result is ready.")
+                map_player = quantum_player(quantum, names, legs, noisy)
+                quantum_details(quantum, chosen)
+            elif state == "failed":
+                st.error(f"Grover then QAOA failed ({type(quantum).__name__}: {quantum}). "
+                         "Press Find routes to try again.")
+            else:
+                wait_for_job("quantum", chosen)
+        else:  # Compare
+            device = pick_device()
+            name, best = shortest_known(solved)
+            if best:
+                title, how = ("Shortest round trip",
+                              f"Found by {ROUND_TRIPS[name][0]}, which is exact.")
+            else:  # too many provinces for brute force: the shorter of the two heuristics
+                name = min(("nearest_neighbour", "two_opt"),
+                           key=lambda n: solved[n]["best_cost_km"])
+                best = solved[name]
+                title = "Best round trip found"
+                how = (f"Found by {ROUND_TRIPS[name][0]}. With this many provinces brute force "
+                       "does not run, so it may not be the shortest.")
+            map_player = convert.best_route(title, how, best["best_route"], names,
+                                            [["Route length", convert.km(best["best_cost_km"])]],
+                                            legs)
+            compare_tab(chosen, solved, quantum, sweep if noise_state == "done" else None, device)
+
+    with the_map:
+        show(map_player or convert.empty_map(method, "Nothing to draw for this method yet.",
+                                             names, names))
 
 
 # Streamlit runs this file as "__main__". The GM-QAOA worker process imports it again
