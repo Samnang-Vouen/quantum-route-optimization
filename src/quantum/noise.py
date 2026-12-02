@@ -32,6 +32,7 @@ Run ``python -m src.quantum.noise`` for the sweep of the docs example, or
 ``python -m src.quantum.noise 3`` for 3 provinces.
 """
 import copy
+import os
 from functools import lru_cache
 from math import exp, log1p
 from time import perf_counter
@@ -55,6 +56,34 @@ SIMULATE_MAX_TWO_QUBIT = 30_000  # density matrix only up to here
 SIMULATE_MAX_QUBITS = 10  # a density matrix of 2^10 x 2^10; 15 qubits would need 16 GB
 TRAJECTORY_MAX_QUBITS = 15  # a statevector of 2^15 amplitudes is small
 TRAJECTORY_MAX_ERRORS = 12  # expected errors per run; above, f < 1e-5: random output
+# With fewer cores (a free cloud server), the trajectories of 3 provinces would take more
+# than 20 minutes, so those devices are estimated instead.
+TRAJECTORY_MIN_CPUS = 4
+
+
+def available_cpus():
+    """How many CPU cores this process may really use. In a cloud container
+    os.cpu_count() reports the whole host; the container's share is in its cgroup."""
+    try:  # cgroup v2: "max 100000" or "200000 100000" (quota, period)
+        with open("/sys/fs/cgroup/cpu.max") as f:
+            quota, period = f.read().split()
+        if quota != "max":
+            return max(1, int(quota) // int(period))
+    except (OSError, ValueError):
+        pass
+    try:  # cgroup v1
+        with open("/sys/fs/cgroup/cpu/cpu.cfs_quota_us") as f:
+            quota = int(f.read())
+        with open("/sys/fs/cgroup/cpu/cpu.cfs_period_us") as f:
+            period = int(f.read())
+        if quota > 0:
+            return max(1, quota // period)
+    except (OSError, ValueError):
+        pass
+    try:
+        return len(os.sched_getaffinity(0))
+    except AttributeError:  # macOS
+        return os.cpu_count() or 1
 CIRCUITS = ("Grover", "GM-QAOA")
 IDEAL, FEZ = "ideal", "FakeFez"  # device keys next to the p values
 FEZ_SCALE = {FEZ: 1.0, "FakeFez/10": 0.1, "FakeFez/100": 0.01}  # error-rate multiplier
@@ -82,7 +111,7 @@ def depolarizing_model(p):
     return model
 
 
-@lru_cache(maxsize=len(FEZ_SCALE))
+@lru_cache(maxsize=1)  # about 190 MB each: one at a time (the sweep runs them in order)
 def device_model(scale=1.0):
     """FakeFez's own noise: gate errors, T1/T2 and readout errors. scale < 1 divides
     every error by 1/scale and makes T1 and T2 1/scale times longer."""
@@ -340,7 +369,13 @@ def sweep(distances, k, p, gm_angles, progress=None):
            "baseline": random_baseline(distances, k),
            "fez_error": fez_two_qubit_error(), "circuits": {}}
     n, total = k * k, grover.total_qubits(k)
-    whole = total <= FULL_COMPILE_MAX_QUBITS and k <= qaoa.MATRIX_MAX_K
+    # A whole circuit is compiled only when it will be simulated. Compiling GM-QAOA for
+    # 3 provinces (78,000 two-qubit gates) needs about 2.5 GB; just to estimate, the
+    # compiled parts (as for 4 provinces) give nearly the same gate counts.
+    simulated = (total <= SIMULATE_MAX_QUBITS
+                 or (total <= TRAJECTORY_MAX_QUBITS
+                     and available_cpus() >= TRAJECTORY_MIN_CPUS))
+    whole = total <= FULL_COMPILE_MAX_QUBITS and k <= qaoa.MATRIX_MAX_K and simulated
     pairs = circuits(distances, k, p, gm_angles) if whole else dict.fromkeys(CIRCUITS)
     for name, pair in pairs.items():
         began = perf_counter()
@@ -354,7 +389,8 @@ def sweep(distances, k, p, gm_angles, progress=None):
             if (device_circuit.num_qubits <= SIMULATE_MAX_QUBITS
                     and cost["two_qubit"] <= SIMULATE_MAX_TWO_QUBIT):
                 method = "simulated"
-            elif device_circuit.num_qubits <= TRAJECTORY_MAX_QUBITS:
+            elif (device_circuit.num_qubits <= TRAJECTORY_MAX_QUBITS
+                  and available_cpus() >= TRAJECTORY_MIN_CPUS):
                 method = "trajectories"
                 traj = trajectory_circuit(device_circuit, n)
             else:

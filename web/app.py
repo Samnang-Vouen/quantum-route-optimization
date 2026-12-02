@@ -3,6 +3,7 @@ import hashlib
 import importlib
 import multiprocessing
 import multiprocessing.forkserver
+import os
 import pickle
 import sys
 import threading
@@ -182,6 +183,15 @@ def tours(code, chosen):
 # each worker must import numpy itself, after it is created.
 WORKERS = multiprocessing.get_context("forkserver")
 
+# Qiskit Aer and numpy start one thread per core they see. In a cloud container they
+# see the whole host (often dozens of cores) while the app may use only one or two, and
+# the threads then starve the page. The worker inherits these limits (it imports numpy
+# and Qiskit itself, after the fork server starts); one core is left for the page.
+WORKER_THREADS = str(max(1, noise.available_cpus() - 1))
+for _name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
+              "VECLIB_MAXIMUM_THREADS", "NUMEXPR_NUM_THREADS"):
+    os.environ.setdefault(_name, WORKER_THREADS)
+
 
 def start_fork_server():
     """Start the fork server if it is not running. Cheap when it already is."""
@@ -190,7 +200,8 @@ def start_fork_server():
 
 
 def new_pool():
-    return ProcessPoolExecutor(max_workers=1, mp_context=WORKERS)
+    return ProcessPoolExecutor(max_workers=1, mp_context=WORKERS,
+                               initializer=quantum_job.lower_priority)
 
 
 @st.cache_resource
@@ -210,8 +221,9 @@ def quantum_jobs():
 JOB_NAMES = {"quantum": "Grover then QAOA", "noise": "The noise sweep"}
 JOB_TIME = {"quantum": "3 or 4 provinces take about 15 seconds",
             "noise": "2 provinces take under a minute; 3 provinces take about 5 to 8 "
-                     "minutes, because their 15-qubit circuits are simulated gate by gate "
-                     "with noise"}
+                     "minutes on a computer with 4 or more cores, because their 15-qubit "
+                     "circuits are simulated gate by gate with noise (on a smaller server "
+                     "they are estimated, which is quick)"}
 
 
 def job_file(kind, chosen):
