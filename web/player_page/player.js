@@ -10,6 +10,7 @@ const el = (tag, text, cls) => {
 
 // ---- map. Without Leaflet the side panel still works.
 let map = null, layer = null, treeLayers = [], treeShown = 0;
+let fit = () => {}, cardWidth = 320;  // room kept free on the left for the info card
 const markers = {};
 if (window.L) {
   const BLANK = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
@@ -24,17 +25,19 @@ if (window.L) {
   }).addTo(map);
   // the provinces and every road between them, so no road runs off the map
   const points = Object.values(D.places).concat(...Object.values(D.legs || {}));
-  // padding: keep the provinces clear of the info card (left) and the search box (top right)
-  const fit = () => map.fitBounds(L.latLngBounds(points), {
-    animate: false, paddingTopLeft: [320, 130], paddingBottomRight: [40, 100]
+  // padding: keep the provinces clear of the info card (left), the search bar (top)
+  // and the play controls (bottom)
+  fit = () => map.fitBounds(L.latLngBounds(points), {
+    animate: false, paddingTopLeft: [cardWidth, 90], paddingBottomRight: [110, 90]  // 110: room for labels
   });
   fit();
-  // Streamlit draws hidden tabs with size 0, so fit again once the size is known.
-  let width = $('map').clientWidth;
+  // The map's size is known only once the page is laid out (and it follows the
+  // window height), so fit again whenever it changes.
+  let size = `${$('map').clientWidth}x${$('map').clientHeight}`;
   new ResizeObserver(() => {
-    const w = $('map').clientWidth;
-    if (w && w !== width) {
-      width = w;
+    const now = `${$('map').clientWidth}x${$('map').clientHeight}`;
+    if ($('map').clientWidth && now !== size) {
+      size = now;
       map.invalidateSize({animate: false});
       fit();
     }
@@ -271,6 +274,21 @@ $('next').onclick = () => {
   pause();
   show(at + 1, 500);
 };
+// ---- the info card can be hidden. The choice is kept for the next map when the
+// browser allows it (the map is rebuilt every time the page changes).
+function setInfo(open) {
+  document.querySelector('.side').hidden = !open;
+  $('info').textContent = open ? '✕ Hide info' : 'ⓘ Show info';
+  $('info').setAttribute('aria-expanded', open);
+  try { localStorage.setItem('route-info', open ? 'shown' : 'hidden'); } catch (e) {}
+  cardWidth = open ? 320 : 40;
+  fit();
+}
+$('info').onclick = () => setInfo(document.querySelector('.side').hidden);
+let infoWas = null;
+try { infoWas = localStorage.getItem('route-info'); } catch (e) {}
+if (infoWas === 'hidden') setInfo(false);
+
 $('slider').max = D.frames.length - 1;
 $('slider').oninput = () => {
   pause();

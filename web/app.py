@@ -53,18 +53,27 @@ ORANGE = "#F97316"
 
 # Page styling. Streamlit gives a container with key="x" the CSS class "st-key-x".
 # The province search floats over the top right of the map.
+LOGO = ROOT / "web" / "assets" / "logo.svg"
+FULL = "calc(100vh - 8.5rem)"  # height of the map and the left panel: the window minus the top
+
+# Page styling. Streamlit gives a container with key="x" the CSS class "st-key-x".
+# The province search floats over the top of the map, across its whole width.
 CSS = f"""
 <style>
-.block-container {{ padding-top: 2rem; }}
+.block-container {{ padding-top: 3.8rem; padding-bottom: 1rem; }}
 .st-key-map_area {{ position: relative; gap: 0; }}
+.st-key-map_area iframe {{ height: {FULL} !important; }}
+.st-key-panel {{ height: {FULL} !important; min-height: {FULL}; max-height: {FULL};
+                 overflow-y: auto; border: 1px solid #FED7AA; border-radius: 20px;
+                 padding: 1rem; }}
 .st-key-search_box {{
-    position: absolute; top: 14px; right: 14px; width: 340px; z-index: 1000;
-    background: white; border-radius: 20px; padding: 10px 12px 2px;
+    position: absolute; top: 12px; left: 12px; right: 12px; width: auto !important; z-index: 1000;
+    background: white; border-radius: 999px; padding: 6px 8px 6px 14px;
     box-shadow: 0 4px 18px rgba(0, 0, 0, 0.15);
 }}
 .st-key-search_box button {{ border-radius: 999px; }}
+.st-key-search_box [data-testid="stForm"] {{ padding: 0; }}
 div[data-testid="stButtonGroup"] button {{ border-radius: 999px; padding: 0.3rem 1.1rem; }}
-.st-key-panel {{ border: 1px solid #FED7AA; border-radius: 20px; }}
 .st-key-device_box {{ border: 1px solid #FED7AA; border-radius: 16px; padding: 10px 14px;
                       background: #FFF7ED; }}
 </style>
@@ -751,22 +760,23 @@ def main():
     st.set_page_config(page_title="Quantum Route Optimization", layout="wide")
     start_fork_server()  # before any road work: see WORKERS
     st.markdown(CSS, unsafe_allow_html=True)
-    st.title("Shortest route through Cambodian provinces")
+    st.logo(str(LOGO), size="large")  # small logo top left instead of a big title
     method = st.pills("Method", METHODS, default=METHODS[0], key="method",
                       label_visibility="collapsed") or METHODS[0]
     options = [p for p in distances().index if p != data.START]
 
     left, right = st.columns([2, 3], gap="large")
-    panel = left.container(height=SHOW, key="panel")
+    panel = left.container(key="panel")  # its height is set in CSS: the window height
     with right, st.container(key="map_area"):
         with st.container(key="search_box"):
             # A form, so that nothing is computed while the user is still choosing.
             with st.form("provinces", border=False):
-                picked = st.multiselect(f"Provinces to visit (start and end: {data.START})",
-                                        options, default=st.session_state.get("chosen", ()),
-                                        placeholder="Search provinces to visit…",
-                                        label_visibility="collapsed")
-                submitted = st.form_submit_button("Find routes", type="primary",
+                search, go = st.columns([5, 1], vertical_alignment="center")
+                picked = search.multiselect(
+                    f"Provinces to visit (start and end: {data.START})", options,
+                    default=st.session_state.get("chosen", ()), label_visibility="collapsed",
+                    placeholder=f"Search provinces to visit from {data.START}…")
+                submitted = go.form_submit_button("Find routes", type="primary",
                                                   use_container_width=True)
         the_map = st.container()  # drawn last, under the search box
 

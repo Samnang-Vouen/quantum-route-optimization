@@ -18,12 +18,12 @@ body {
   background: #fff;
 }
 
-/* The map fills the whole frame. The info card (top left) and the controls
-   (bottom right) float on top of it. The page leaves the top right free for
-   the province search, which Streamlit draws over this frame. */
+/* The map fills the whole frame (the frame follows the window height). The info
+   card (left) and the controls (bottom right) float on top of it. The page keeps
+   the top strip free for the province search, which Streamlit draws over this frame. */
 .wrap {
   position: relative;
-  height: 640px;
+  height: 100vh;
   border: 1px solid var(--line);
   border-radius: 20px;
   overflow: hidden;
@@ -35,13 +35,26 @@ body {
   background: #f5f5f4;
 }
 
+/* the Hide info / Show info button, under the search bar */
+.info-btn {
+  position: absolute;
+  top: 84px;
+  left: 14px;
+  z-index: 1001;
+  min-height: 32px;
+  padding: 4px 14px;
+  font-size: 13px;
+  font-weight: 600;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.15);
+}
+
 .side {
   position: absolute;
-  top: 14px;
+  top: 126px;
   left: 14px;
   z-index: 1000;
   width: 290px;
-  max-height: calc(100% - 100px);
+  max-height: calc(100% - 210px);
   padding: 14px 16px;
   display: flex;
   flex-direction: column;
@@ -50,6 +63,10 @@ body {
   border-radius: 16px;
   box-shadow: 0 4px 18px rgba(0, 0, 0, 0.15);
   overflow: auto;
+}
+
+.side[hidden] {
+  display: none;
 }
 
 h2 {
@@ -208,6 +225,7 @@ input[type=range] {
 @media (max-width: 640px) {
   .side {
     width: auto;
+    top: 126px;
     right: 14px;
     max-height: 45%;
   }
