@@ -24,6 +24,10 @@ env/
 .DS_Store
 Thumbs.db
 
+# Claude Code
+CLAUDE.md
+.claude/
+
 # Logs
 *.log
 
