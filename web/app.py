@@ -1,5 +1,6 @@
 """The website. Run from the project folder:  streamlit run web/app.py"""
 import hashlib
+import importlib
 import multiprocessing
 import multiprocessing.forkserver
 import pickle
@@ -22,6 +23,12 @@ import streamlit as st  # noqa: E402
 from src import classical, data, scaling  # noqa: E402
 from src.quantum import figures, grover, noise, qaoa  # noqa: E402
 from web import convert, player, quantum_job  # noqa: E402
+
+# Streamlit reruns this file when it changes, but keeps the modules it imports, so an
+# edit to the charts or the map code would need a restart of the app. These two are
+# plain drawing code (no state, no caches), so they are reloaded on every run.
+importlib.reload(figures)
+importlib.reload(convert)
 
 LAYERS = 2  # QAOA rounds (p)
 SHOW = 645  # height of the map (the player) in pixels; the left panel matches it
@@ -521,8 +528,32 @@ def scaling_picture(code, chosen):
 def compare_tab(chosen, solved, quantum, sweep, device):
     """Every classical and quantum algorithm side by side: a table, a chart, and what
     the comparison shows."""
-    st.subheader("All algorithms compared")
     device_badge(device)
+    if isinstance(quantum, dict) and sweep is not None:
+        label = noise.device_label(device)
+        st.subheader("Every tour: classical vs Grover then QAOA (ideal and noisy)")
+        st.image(tour_histogram(sweep, device, solved))
+        classical = ("Classical algorithms are deterministic: each one always returns the same "
+                     "route, so it is 100% on that tour. When two tours have the same length, "
+                     "both are the shortest, and different algorithms may return different "
+                     "ones. ")
+        if device == noise.IDEAL:
+            st.caption(classical + "The ideal quantum simulator puts almost all the probability "
+                       "on the shortest tour. Choose Depolarizing gate noise or FakeFez in the "
+                       "device box to see the same circuit with noise next to it.")
+        else:
+            here = sweep["circuits"]["GM-QAOA"]["devices"][device]
+            st.caption(
+                classical + f"Grover then QAOA is shown twice: without noise and on {label} "
+                f"(the last bar). Noise does not change any route's length: it moves "
+                f"probability away from the shortest tour to the other tours and to invalid "
+                f"bitstrings (here {pct(here['invalid_prob'])} of measurements are not a "
+                "route at all)." + (" On this device the result is erased: every bitstring "
+                "is about equally likely." if erased(sweep, device) else ""))
+    elif isinstance(quantum, dict) and len(chosen) <= qaoa.MAX_K:
+        st.caption("The histogram of every tour, ideal vs noisy, appears here when the noise "
+                   "sweep has finished.")
+    st.subheader("All algorithms compared")
     st.dataframe(compare_table(chosen, solved, quantum, sweep, device), hide_index=True)
     st.caption(
         "Round trip: start and end in Phnom Penh, visit every chosen province. 'Work done' "
@@ -704,6 +735,51 @@ def device_badge(device):
              color=BADGE[device_kind(device)])
 
 
+CLASSICAL_COLOURS = ["#1baf7a", "#8b5cf6", "#c99a06"]  # brute force, nearest neighbour, 2-opt
+
+
+def same_tour(route, tour):
+    """True when a round trip is the tour, in either direction."""
+    return route == tour or route == tour[::-1]
+
+
+def tour_histogram(sweep, device, solved=None):
+    """PNG: Grover then GM-QAOA's probability of measuring each tour (shortest first)
+    and of an invalid bitstring, ideal next to the chosen device (ideal only for the
+    ideal device).
+
+    solved: optional classical results (see tours()). Each classical algorithm that
+    ran is drawn first: it always returns the same route, so it is 100% on that tour."""
+    tours, lengths = sweep["tours"], sweep["lengths"]
+    order = sorted(range(len(tours)), key=lambda j: lengths[j])
+    best = lengths[order[0]]
+    rows = [f"{chr(65 + n)} · {lengths[j]:,.0f} km"
+            + (" (shortest)" if lengths[j] - best <= qaoa.TIE_KM else "")
+            for n, j in enumerate(order)]
+    devices = sweep["circuits"]["GM-QAOA"]["devices"]
+
+    def column(numbers):
+        return [numbers["tour_prob"][j] for j in order] + [numbers["invalid_prob"]]
+
+    series, colours = {}, []
+    for (name, row), colour in zip(ROUND_TRIPS.items(), CLASSICAL_COLOURS):
+        result = (solved or {}).get(name)
+        if result is not None:
+            series[row[0]] = [1.0 if same_tour(result["best_route"], tours[j]) else 0.0
+                              for j in order] + [0.0]
+            colours.append(colour)
+    series["Grover then QAOA, ideal"] = column(devices[noise.IDEAL])
+    colours.append(figures.SERIES[0])
+    if device != noise.IDEAL:
+        series[f"Grover then QAOA, {noise.device_label(device)}"] = column(devices[device])
+        colours.append(figures.SERIES[1])
+    title = ("Probability of each tour: classical vs Grover then QAOA" if solved else
+             "After Grover then QAOA: probability of measuring each tour")
+    chart = figures.probability_chart(rows + ["Invalid bitstrings"], series, title,
+                                      colours=colours, label_all=bool(solved))
+    return figures.png(chart, WEB_DPI)
+
+
 def erased(sweep, device):
     """True when the device leaves GM-QAOA no better than about random guessing."""
     here = sweep["circuits"]["GM-QAOA"]["devices"][device]["p_optimal"]
@@ -743,18 +819,7 @@ def device_section(sweep, device):
                   f"{gap:+,.0f} km vs ideal" if abs(gap) > qaoa.TIE_KM else "same tour as ideal",
                   delta_color="inverse" if abs(gap) > qaoa.TIE_KM else "off")
 
-    tours, lengths = sweep["tours"], sweep["lengths"]
-    order = sorted(range(len(tours)), key=lambda j: lengths[j])
-    rows = [f"{chr(65 + n)} · {lengths[j]:,.0f} km" for n, j in enumerate(order)]
-
-    def column(numbers):
-        return [numbers["tour_prob"][j] for j in order] + [numbers["invalid_prob"]]
-
-    chart = figures.probability_chart(
-        rows + ["Invalid bitstrings"],
-        {"Ideal": column(ideal_gm), label: column(here_gm)},
-        "After Grover then GM-QAOA: probability of measuring each tour")
-    st.image(figures.png(chart, WEB_DPI))
+    st.image(tour_histogram(sweep, device))
     if here_gm["tied"]:
         st.info(f"**Why every {label} bar is the same tiny number:** noise makes the output "
                 "completely random, so every one of the bitstrings is equally likely. A tour is "

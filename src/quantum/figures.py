@@ -256,28 +256,32 @@ def _small_percent(v):
         digits += 1
     return f"{100 * v:.{digits}f}%"
 
-def probability_chart(rows, series, title):
+def probability_chart(rows, series, title, colours=None, label_all=False):
     """Return a horizontal grouped bar chart of probabilities.
 
-    rows: row labels, top to bottom. series: {name: [probability per row]}, at most
-    two series, coloured in a fixed order. Only the last series gets value labels;
-    the full numbers belong in a table next to the chart.
+    rows: row labels, top to bottom. series: {name: [probability per row]}, coloured
+    in a fixed order (or by colours: one colour per series). Only the last series
+    gets value labels, unless label_all; the full numbers belong in a table next to
+    the chart.
     """
-    if len(series) > len(SERIES):
-        raise ValueError(f"at most {len(SERIES)} series")
+    colours = colours or SERIES
+    if len(series) > len(colours):
+        raise ValueError(f"at most {len(colours)} series")
     count = len(series)
-    slot = 0.36  # height of one bar, as a share of a row
-    figure, ax = plt.subplots(figsize=(7.5, 0.75 + 0.62 * len(rows)))
+    slot = min(0.36, 0.8 / count - 0.03)  # height of one bar, as a share of a row
+    figure, ax = plt.subplots(figsize=(7.5, 0.75 + max(0.62, 0.21 * count) * len(rows)))
     figure.patch.set_facecolor(SURFACE)
     ax.set_facecolor(SURFACE)
     for s, (name, values) in enumerate(series.items()):
         # bars of one row sit next to each other with a small gap, top series first
-        offset = (s - (count - 1) / 2) * (slot + 0.04)
+        offset = (s - (count - 1) / 2) * (slot + (0.04 if count <= 2 else 0.03))
         positions = [r + offset for r in range(len(rows))]
-        ax.barh(positions, [100 * v for v in values], height=slot, color=SERIES[s], label=name,
+        ax.barh(positions, [100 * v for v in values], height=slot, color=colours[s], label=name,
                 zorder=2)
-        if s == count - 1:  # label the result, not every bar
+        if label_all or s == count - 1:  # label the result, not every bar
             for y, v in zip(positions, values):
+                if label_all and v == 0:
+                    continue  # many series: an empty bar needs no "0%"
                 text = _small_percent(v)
                 ax.text(100 * v + 1, y, text, va="center", ha="left", fontsize=9, color=INK_SECONDARY)
     ax.set_yticks(range(len(rows)), rows, fontsize=10, color=INK)
@@ -289,9 +293,15 @@ def probability_chart(rows, series, title):
     for side in ("top", "right", "bottom"):
         ax.spines[side].set_visible(False)
     ax.spines["left"].set_color(BASELINE)
-    ax.set_title(title, loc="left", fontsize=11, color=INK, pad=28)  # the legend sits under it
-    legend = ax.legend(loc="lower left", bbox_to_anchor=(0, 1.0), ncol=count, frameon=False,
-                       fontsize=9, handlelength=1.2)
+    if count > 2:  # many bars per row: a thin line between rows keeps the groups apart
+        for r in range(len(rows) - 1):
+            ax.axhline(r + 0.5, color=GRID, linewidth=0.8, zorder=1)
+    columns = count if count <= 3 else 2
+    legend_rows = -(-count // columns)
+    # the legend sits under the title: one line of legend is about 16 points high
+    ax.set_title(title, loc="left", fontsize=11, color=INK, pad=12 + 16 * legend_rows)
+    legend = ax.legend(loc="lower left", bbox_to_anchor=(0, 1.0), ncol=columns,
+                       frameon=False, fontsize=9, handlelength=1.2)
     for text in legend.get_texts():
         text.set_color(INK_SECONDARY)
     figure.tight_layout()
