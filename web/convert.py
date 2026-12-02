@@ -204,8 +204,15 @@ def _tour_road(tour, legs, shift):
     return road, {name: along[i] / along[-1] for name, i in stops.items()}
 
 
-def quantum(tours, lengths, frames, names, how, legs):
+NOISE_STEPS = 4  # drawn steps from the ideal result to the noisy one
+
+
+def quantum(tours, lengths, frames, names, how, legs, noisy=None):
     """tours, lengths and every tour_prob use the same order. legs: see road_legs.
+
+    noisy: optional (device label, noise.numbers of GM-QAOA on that device). The
+    animation then ends on the device: after the ideal steps, the probabilities move
+    to the noisy ones, and the answer is the most likely tour there.
 
     Grover has no "next place" like a classical search: it holds all bitstrings at once. So
     the drawn length of a tour is its probability compared with an equal share:
@@ -272,11 +279,25 @@ def quantum(tours, lengths, frames, names, how, legs):
         towards(before, after, QAOA_STEPS, f"Stage 2 · {after['label']}: likely routes stay, "
                 "unlikely ones shrink", "qaoa")
 
-    last = frames[-1]["tour_prob"]
+    title, end = "Grover then QAOA", frames[-1]
+    if noisy is not None:
+        label, end = noisy
+        title = f"Grover then QAOA on {label}"
+        towards(frames[-1], end, NOISE_STEPS, f"Noise · {label}: gate errors move probability "
+                "away from the answer, to every bitstring", "qaoa")
+    last = end["tour_prob"]
     top = last.index(max(last))
-    out.append(_frame(f"Most likely answer when measured: {arrow(tours[top])}",
-                      [{"road": j, "style": "explored", "opacity": 0.55} for j in order]
-                      + [{"road": top, "style": "best", "opacity": 1}], names,
-                      [["Probability", f"{last[top]:.1%}"], ["Route length", km(lengths[top])]]))
-    return _player("Grover then QAOA", how, names, out, roads=[roads[j] for j in range(count)],
+    grey = [{"road": j, "style": "explored", "opacity": 0.55} for j in order]
+    where = "" if noisy is None else f" on {noisy[0]}"
+    if noisy is not None and end.get("tied"):
+        out.append(_frame(f"Measured{where}: every tour is equally likely, so the output is "
+                          "random", grey, names,
+                          [["Probability of each tour", f"{last[0]:.2%}"],
+                           ["P(valid)", f"{1 - end['invalid_prob']:.1%}"]]))
+    else:
+        out.append(_frame(f"Most likely answer when measured{where}: {arrow(tours[top])}",
+                          grey + [{"road": top, "style": "best", "opacity": 1}], names,
+                          [["Probability", f"{last[top]:.1%}"],
+                           ["Route length", km(lengths[top])]]))
+    return _player(title, how, names, out, roads=[roads[j] for j in range(count)],
                    legend=LEGENDS["quantum"])

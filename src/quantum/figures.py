@@ -370,7 +370,7 @@ def noise_chart(levels, series, baseline, title, fez=None):
     figure, ax = plt.subplots(figsize=(7.5, 4.2))
     figure.patch.set_facecolor(SURFACE)
     ax.set_facecolor(SURFACE)
-    ax.set_xscale("symlog", linthresh=0.001)  # shows p = 0 next to 0.001 ... 1
+    ax.set_xscale("symlog", linthresh=min(levels))  # shows p = 0 next to the smallest p ... 1
     ax.axhline(100 * baseline, color=MUTED, linewidth=1.5, linestyle=(0, (4, 3)), zorder=1)
     ax.annotate("random guessing", (xs[-1], 100 * baseline), xytext=(0, 5),
                 textcoords="offset points", ha="right", va="bottom", fontsize=9, color=MUTED)
@@ -388,7 +388,7 @@ def noise_chart(levels, series, baseline, title, fez=None):
         x, at = fez
         ax.annotate("FakeFez", (x, max(100 * v for v in at.values())), xytext=(0, 9),
                     textcoords="offset points", ha="center", fontsize=9, color=INK)
-    ax.set_xlim(-0.0004, 1.4)
+    ax.set_xlim(-0.4 * min(levels), 1.4)
     ax.set_xticks(xs, ["0\n(ideal)", *[f"{p:g}" for p in levels]], fontsize=9, color=MUTED)
     ax.set_xlabel("Error per gate, p", fontsize=9, color=INK_SECONDARY)
     ax.set_ylim(0, 105)

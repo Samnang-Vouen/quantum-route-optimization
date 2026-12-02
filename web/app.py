@@ -171,7 +171,9 @@ def quantum_jobs():
 #              GM-QAOA's angles, so it is always submitted after "quantum".
 JOB_NAMES = {"quantum": "Grover then QAOA", "noise": "The noise sweep"}
 JOB_TIME = {"quantum": "3 or 4 provinces take about 15 seconds",
-            "noise": "about 15 seconds"}
+            "noise": "2 provinces take under a minute; 3 provinces take about 5 to 8 "
+                     "minutes, because their 15-qubit circuits are simulated gate by gate "
+                     "with noise"}
 
 
 def job_file(kind, chosen):
@@ -556,14 +558,20 @@ def one_tour_notice(tours):
                 "same as 'any valid route'. Choose 3 provinces to see QAOA optimise.")
 
 
-def quantum_tab(result, chosen, names, legs):
-    """Show the finished quantum result: the animation, the probabilities, the circuit."""
+def quantum_tab(result, chosen, names, legs, noisy=None):
+    """Show the finished quantum result: the animation, the probabilities, the circuit.
+
+    noisy: optional (device label, GM-QAOA's numbers on that device): the animation
+    then ends on that device instead of the ideal simulator."""
     one_tour_notice(result["tours"])
-    show(convert.quantum(
-        result["tours"], result["lengths"], result["frames"], names,
-        "Grover makes every valid route equally likely, then QAOA moves the "
-        "probability to the shortest one. Drawn length and width show probability: "
-        "no route is visited before another.", legs))
+    how = ("Grover makes every valid route equally likely, then QAOA moves the "
+           "probability to the shortest one. Drawn length and width show probability: "
+           "no route is visited before another.")
+    if noisy is not None:
+        how += (f" The last steps add the noise of {noisy[0]}: the same circuit, measured on "
+                "that device.")
+    show(convert.quantum(result["tours"], result["lengths"], result["frames"], names, how,
+                         legs, noisy))
     st.subheader("Probabilities")
     probabilities(result)
     st.subheader("The whole circuit: Grover, then QAOA")
@@ -592,7 +600,12 @@ def pct(value):
 
 
 def device_kind(device):
-    return "ideal" if device == noise.IDEAL else "fake" if device == noise.FEZ else "depol"
+    return ("ideal" if device == noise.IDEAL else
+            "fake" if noise.fez_scale(device) is not None else "depol")
+
+
+FEZ_CHOICES = {"Today (as measured)": noise.FEZ, "Errors ÷ 10 (future chip)": "FakeFez/10",
+               "Errors ÷ 100 (future chip)": "FakeFez/100"}
 
 
 def pick_device():
@@ -600,22 +613,27 @@ def pick_device():
     with st.sidebar:
         st.header("Quantum device")
         kind = DEVICE_KINDS[st.radio("Run the quantum circuits on", list(DEVICE_KINDS))]
-        p = None
+        p, fez = None, noise.FEZ
         if kind == "ideal":
             st.caption("A perfect quantum computer: no errors.")
         elif kind == "depol":
-            p = st.select_slider("Error per gate, p", options=noise.LEVELS, value=0.001,
+            p = st.select_slider("Error per gate, p", options=noise.LEVELS, value=1e-5,
                                  format_func=lambda x: f"{x:g}")
             st.caption("After every sx, x and cz gate, the qubits it touched become random with "
                        "probability p. rz has no error: on IBM hardware it is a frame change, not "
-                       "a pulse. The best chips today have p around 0.001 to 0.005.")
+                       "a pulse. The best chips today have p around 0.001 to 0.005; smaller p "
+                       "stands for future, better chips. To see the result fade step by step, "
+                       "try p from 0.00001 to 0.001 with 2 provinces, or from 0.000001 to "
+                       "0.0001 with 3.")
         else:
+            fez = FEZ_CHOICES[st.radio("Error rates", list(FEZ_CHOICES))]
             st.caption("A copy of IBM's 156-qubit Heron chip: its measured gate errors, T1/T2 "
                        "relaxation and readout errors, and its wiring (qubits only talk to "
-                       "neighbours, so the compiler adds extra gates).")
+                       "neighbours, so the compiler adds extra gates). The future versions "
+                       "divide every error by 10 or 100 and make T1/T2 that much longer.")
         st.caption("Every device is computed once in the background after Grover then QAOA, "
                    "so switching here is instant.")
-    return {"ideal": noise.IDEAL, "depol": p, "fake": noise.FEZ}[kind]
+    return {"ideal": noise.IDEAL, "depol": p, "fake": fez}[kind]
 
 
 def device_badge(device):
@@ -641,7 +659,7 @@ def device_section(sweep, device):
                  f"{pct(here_gm['p_optimal'])}, and random guessing gives "
                  f"{pct(base['p_optimal'])}: the measurements are almost random bit patterns. "
                  "This is why Grover-style algorithms need error-corrected quantum computers. "
-                 "The animation further down shows the ideal simulator.",
+                 "The animation further down ends with this noisy result.",
                  icon=":material/warning:")
 
     def points(value, ideal):
@@ -681,11 +699,21 @@ def device_section(sweep, device):
                 f"{pct(here_gm['tour_prob'][0])}, and everything else, "
                 f"{here_gm['invalid_prob']:.2%}, is not a route at all. The noise has not made "
                 "the probabilities stay the same: it has erased the ideal result (blue).")
-    how = (f"counted from {sweep['shots']:,} shots" if gm["method"] == "simulated" else
-           f"estimated: the circuit has {gm['cost']['qubits']} qubits and "
-           f"{gm['cost']['two_qubit']:,} two-qubit gates, too large to simulate with noise "
-           f"here, so probability = f × ideal + (1 − f) × random, where "
-           f"f = {here_gm['survival']:.2g} is the chance that no gate fails")
+    method = here_gm.get("method", gm["method"])
+    errors = here_gm.get("expected_errors")
+    expect = "" if errors is None else f" (about {errors:,.2g} gate errors expected per run)"
+    if method == "simulated":
+        how = f"counted from {sweep['shots']:,} shots of a full noisy simulation{expect}"
+    elif method == "trajectories":
+        how = (f"from a full noisy simulation, gate by gate: the average of "
+               f"{sweep['trajectories']} noisy runs of the {gm['cost']['qubits']}-qubit circuit, "
+               f"each with its own random gate errors{expect}. With this many runs a number "
+               "can be off by a few percentage points")
+    else:
+        how = (f"estimated: probability = f × ideal + (1 − f) × random, where "
+               f"f = {here_gm['survival']:.2g} is the chance that no gate fails{expect}. "
+               "With this many errors the output is random, so it is not worth simulating "
+               "gate by gate")
     st.caption(f"{label}: the circuit is compiled for FakeFez's 156 qubits and its native "
                f"gates; the numbers are {how}. The QAOA angles are the ones trained without "
                "noise. Each route keeps its length: noise only changes how often each one is "
@@ -747,16 +775,21 @@ def main():
         if not runs_quantum:
             st.info(not_run)
         elif state == "done":
+            noisy = None
             if device != noise.IDEAL:
-                st.subheader(f"On {noise.device_label(device)}")
+                label = noise.device_label(device)
+                st.subheader(f"On {label}")
                 if noise_state == "done":
                     device_section(sweep, device)
-                elif noise_state == "failed":
-                    noise_failed()
+                    noisy = (label, sweep["circuits"]["GM-QAOA"]["devices"][device])
+                    st.subheader(f"Animation: the ideal circuit, then the noise of {label}")
                 else:
-                    wait_for_job("noise", chosen)
-                st.subheader("Ideal simulator (no noise)")
-            quantum_tab(quantum, chosen, names, legs)
+                    if noise_state == "failed":
+                        noise_failed()
+                    else:
+                        wait_for_job("noise", chosen)
+                    st.subheader("Ideal simulator (no noise), until the noise result is ready")
+            quantum_tab(quantum, chosen, names, legs, noisy)
         elif state == "failed":
             st.error(f"Grover then QAOA failed ({type(quantum).__name__}: {quantum}). "
                      "Press Find routes to try again.")
