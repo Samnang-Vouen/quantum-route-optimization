@@ -1,8 +1,10 @@
 :root {
-  --ink: #1b1f24;
+  --ink: #1f2937;
   --muted: #5b6470;
-  --line: #dde1e6;
-  --focus: #1546b8;
+  --line: #fed7aa;      /* light orange */
+  --orange: #f97316;
+  --orange-dark: #ea580c;
+  --focus: #ea580c;
 }
 
 * {
@@ -16,44 +18,60 @@ body {
   background: #fff;
 }
 
+/* The map fills the whole frame. The info card (top left) and the controls
+   (bottom right) float on top of it. The page leaves the top right free for
+   the province search, which Streamlit draws over this frame. */
 .wrap {
-  display: grid;
-  grid-template-columns: minmax(0, 1.7fr) minmax(280px, 1fr);
-  height: 620px;
+  position: relative;
+  height: 640px;
   border: 1px solid var(--line);
-  border-radius: 10px;
+  border-radius: 20px;
   overflow: hidden;
 }
 
 #map {
-  height: 100%;
-  background: #eef1f4;
+  position: absolute;
+  inset: 0;
+  background: #f5f5f4;
 }
 
 .side {
-  padding: 16px 18px;
+  position: absolute;
+  top: 14px;
+  left: 14px;
+  z-index: 1000;
+  width: 290px;
+  max-height: calc(100% - 100px);
+  padding: 14px 16px;
   display: flex;
   flex-direction: column;
-  gap: 12px;
-  border-left: 1px solid var(--line);
-  background: #fafbfc;
+  gap: 10px;
+  background: rgba(255, 255, 255, 0.94);
+  border-radius: 16px;
+  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.15);
   overflow: auto;
 }
 
 h2 {
-  font-size: 17px;
+  font-size: 16px;
   margin: 0;
 }
 
 .how {
   color: var(--muted);
-  font-size: 13px;
+  font-size: 12.5px;
   margin: 0;
 }
 
 #cap {
   font-weight: 600;
-  min-height: 3em;
+}
+
+#cap:empty,
+#stats:empty,
+#bars:empty,
+#legend:empty {
+  display: none;
 }
 
 #stats {
@@ -76,24 +94,24 @@ h2 {
 
 .bar {
   display: grid;
-  grid-template-columns: 128px minmax(0, 1fr) 48px;
+  grid-template-columns: 96px minmax(0, 1fr) 46px;
   align-items: center;
   gap: 8px;
-  font-size: 13px;
+  font-size: 12.5px;
   margin: 3px 0;
 }
 
 .track {
-  height: 14px;
-  background: #e6e9ed;
-  border-radius: 4px;
+  height: 12px;
+  background: #f1f1f0;
+  border-radius: 999px;
   overflow: hidden;
 }
 
 .fill {
   height: 100%;
   width: 0;
-  border-radius: 0 4px 4px 0;
+  border-radius: 999px;
   transition: width .2s;
 }
 
@@ -115,32 +133,43 @@ h2 {
   margin-right: 5px;
 }
 
+/* the play controls: one white pill at the bottom right of the map */
 .ctrl {
-  margin-top: auto;
-  display: grid;
-  gap: 8px;
-}
-
-.row {
+  position: absolute;
+  right: 14px;
+  bottom: 30px;
+  z-index: 1000;
   display: flex;
-  gap: 8px;
   align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  background: #fff;
+  border-radius: 999px;
+  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.18);
 }
 
 button,
 select {
   font: inherit;
-  padding: 7px 11px;
-  border: 1px solid #c9ced4;
-  border-radius: 7px;
+  padding: 6px 12px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
   background: #fff;
   color: var(--ink);
   cursor: pointer;
-  min-height: 38px;
+  min-height: 36px;
 }
 
 #play {
-  flex: 1;
+  background: var(--orange);
+  border-color: var(--orange);
+  color: #fff;
+  font-weight: 600;
+  padding: 6px 20px;
+}
+
+#play:hover {
+  background: var(--orange-dark);
 }
 
 button:focus-visible,
@@ -151,15 +180,21 @@ input:focus-visible {
 }
 
 input[type=range] {
-  flex: 1;
-  min-width: 0;
+  width: 130px;
+  accent-color: var(--orange);
+}
+
+#count {
+  min-width: 3.5em;
+  font-size: 12.5px;
+  color: var(--muted);
 }
 
 .lbl {
   background: #fff;
-  border: 1px solid #c9ced4;
-  border-radius: 5px;
-  padding: 0 5px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 0 7px;
   font-size: 12px;
   font-weight: 600;
   box-shadow: none;
@@ -171,18 +206,15 @@ input[type=range] {
 }
 
 @media (max-width: 640px) {
-  .wrap {
-    grid-template-columns: 1fr;
-    height: auto;
-  }
-
-  #map {
-    height: 340px;
-  }
-
   .side {
-    border-left: 0;
-    border-top: 1px solid var(--line);
+    width: auto;
+    right: 14px;
+    max-height: 45%;
+  }
+
+  input[type=range],
+  #count {
+    display: none;
   }
 }
 

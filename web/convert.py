@@ -129,6 +129,14 @@ def best_route(title, how, route, names, stats, legs):
         legend=LEGENDS["best_route"])
 
 
+def empty_map(title, how, names, labels):
+    """Return a player with one frame and no route: just the provinces on the map.
+    labels: the provinces whose name is shown."""
+    player = _player(title, how, names, [_frame("", [])])
+    player["labels"] = list(labels)
+    return player
+
+
 # ---- Grover then QAOA -------------------------------------------------------
 
 def tour_names(chosen):

@@ -19,22 +19,18 @@ __PAGE_CSS__
       <dl id="stats"></dl>
       <div id="bars"></div>
       <div id="legend"></div>
-      <div class="ctrl" id="ctrl">
-        <div class="row">
-          <input id="slider" type="range" min="0" value="0" aria-label="Frame">
-          <span id="count" class="num"></span>
-        </div>
-        <div class="row">
-          <button id="prev" aria-label="Previous step">&#9198;</button>
-          <button id="play">&#9654; Play</button>
-          <button id="next" aria-label="Next step">&#9197;</button>
-          <select id="speed" aria-label="Seconds per frame">
-            <option value="250">0.25 s</option>
-            <option value="500" selected>0.5 s</option>
-            <option value="1000">1 s</option>
-          </select>
-        </div>
-      </div>
+    </div>
+    <div class="ctrl" id="ctrl">
+      <button id="prev" aria-label="Previous step">&#9198;</button>
+      <button id="play">&#9654; Play</button>
+      <button id="next" aria-label="Next step">&#9197;</button>
+      <input id="slider" type="range" min="0" value="0" aria-label="Frame">
+      <span id="count" class="num"></span>
+      <select id="speed" aria-label="Seconds per frame">
+        <option value="250">0.25 s</option>
+        <option value="500" selected>0.5 s</option>
+        <option value="1000">1 s</option>
+      </select>
     </div>
   </div>
   <script>

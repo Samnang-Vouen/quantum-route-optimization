@@ -1,0 +1,7 @@
+# Website colours: white background, orange accent (buttons, selected pills, sliders).
+[theme]
+base = "light"
+primaryColor = "#F97316"             # orange
+backgroundColor = "#FFFFFF"          # white
+secondaryBackgroundColor = "#FFF7ED" # very light orange, for input boxes
+textColor = "#1F2937"                # dark grey

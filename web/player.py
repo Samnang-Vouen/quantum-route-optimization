@@ -39,8 +39,8 @@ LEAFLET_CSS = "https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
 
 # Width and dash differ too, so that colour is never the only difference.
 STYLES = {
-    "current": {"color": "#f58a07", "weight": 4},
-    "best": {"color": "#117a43", "weight": 9, "opacity": 0.75},
+    "current": {"color": "#1f2937", "weight": 4},
+    "best": {"color": "#f97316", "weight": 9, "opacity": 0.8},
     "explored": {"color": "#59616b", "weight": 2, "opacity": 0.7},
     "frontier": {"color": "#e0b000", "weight": 4, "dashArray": "7 7"},
     "path": {"color": "#d7261e", "weight": 6},
