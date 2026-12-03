@@ -3,12 +3,11 @@ import hashlib
 import importlib
 import multiprocessing
 import multiprocessing.forkserver
-import os
 import pickle
 import sys
 import threading
 import time
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from itertools import combinations
 from math import factorial
@@ -20,6 +19,14 @@ if str(ROOT) not in sys.path:
 
 import pandas as pd  # noqa: E402
 import streamlit as st  # noqa: E402
+
+if __name__ == "__mp_main__":
+    # This file is being loaded by the background worker (multiprocessing loads the
+    # main script there as __mp_main__), not by the web page. The worker never uses the
+    # page's cached functions, so Streamlit's "No runtime found" warning for each
+    # @st.cache_data below is only noise in the logs.
+    import logging
+    logging.getLogger("streamlit.runtime.caching.cache_data_api").setLevel(logging.ERROR)
 
 from src import classical, data, scaling  # noqa: E402
 from src.quantum import figures, grover, noise, qaoa  # noqa: E402
@@ -183,15 +190,6 @@ def tours(code, chosen):
 # each worker must import numpy itself, after it is created.
 WORKERS = multiprocessing.get_context("forkserver")
 
-# Qiskit Aer and numpy start one thread per core they see. In a cloud container they
-# see the whole host (often dozens of cores) while the app may use only one or two, and
-# the threads then starve the page. The worker inherits these limits (it imports numpy
-# and Qiskit itself, after the fork server starts); one core is left for the page.
-WORKER_THREADS = str(max(1, noise.available_cpus() - 1))
-for _name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
-              "VECLIB_MAXIMUM_THREADS", "NUMEXPR_NUM_THREADS"):
-    os.environ.setdefault(_name, WORKER_THREADS)
-
 
 def start_fork_server():
     """Start the fork server if it is not running. Cheap when it already is."""
@@ -200,8 +198,7 @@ def start_fork_server():
 
 
 def new_pool():
-    return ProcessPoolExecutor(max_workers=1, mp_context=WORKERS,
-                               initializer=quantum_job.lower_priority)
+    return ProcessPoolExecutor(max_workers=1, mp_context=WORKERS)
 
 
 @st.cache_resource
@@ -221,9 +218,8 @@ def quantum_jobs():
 JOB_NAMES = {"quantum": "Grover then QAOA", "noise": "The noise sweep"}
 JOB_TIME = {"quantum": "3 or 4 provinces take about 15 seconds",
             "noise": "2 provinces take under a minute; 3 provinces take about 5 to 8 "
-                     "minutes on a computer with 4 or more cores, because their 15-qubit "
-                     "circuits are simulated gate by gate with noise (on a smaller server "
-                     "they are estimated, which is quick)"}
+                     "minutes, because their 15-qubit circuits are simulated gate by gate "
+                     "with noise"}
 
 
 def job_file(kind, chosen):
@@ -251,10 +247,18 @@ def start_job(kind, chosen, retry=False):
         if run is not None and not (retry and run["future"].done()):
             return
         try:
-            future = _submit(jobs["pool"], kind, chosen, path)
-        except BrokenProcessPool:  # an earlier run crashed the worker: start a new one
-            jobs["pool"] = new_pool()
-            future = _submit(jobs["pool"], kind, chosen, path)
+            try:
+                future = _submit(jobs["pool"], kind, chosen, path)
+            except BrokenProcessPool:  # an earlier run crashed the worker: start a new one
+                jobs["pool"] = new_pool()
+                future = _submit(jobs["pool"], kind, chosen, path)
+        except (EOFError, OSError) as error:
+            # The fork server is gone, and this process can no longer start a new one
+            # safely (see WORKERS). Show it as a failed run instead of crashing the page.
+            future = Future()
+            future.set_exception(RuntimeError(
+                "The background worker could not start. Stop the app (Ctrl+C in the "
+                f"terminal) and run it again. ({type(error).__name__})"))
         jobs["runs"][path] = {"future": future, "started": None}
 
 

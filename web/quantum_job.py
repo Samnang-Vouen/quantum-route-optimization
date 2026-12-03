@@ -15,14 +15,6 @@ from src.quantum import grover, noise, qaoa
 from web import convert
 
 
-def lower_priority():
-    """Run in the worker process when it starts: the web page gets the CPU first."""
-    try:
-        os.nice(10)
-    except OSError:
-        pass
-
-
 def _save(out, path):
     path.parent.mkdir(parents=True, exist_ok=True)
     partial = path.with_suffix(".part")
