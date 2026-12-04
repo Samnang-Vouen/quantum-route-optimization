@@ -40,7 +40,7 @@ LEGENDS = {
     "best_route": {"best": "Shortest route"},
     "quantum": {"grover": "Grover: probability of each tour",
                 "frontier": "Oracle: valid routes marked (sign flipped to −)",
-                "qaoa": "QAOA: probability of each tour",
+                "qaoa": "GM-QAOA: probability of each tour",
                 "explored": "Grover's result (grey trace)",
                 "best": "Most likely answer"},
 }
@@ -137,7 +137,7 @@ def empty_map(title, how, names, labels):
     return player
 
 
-# ---- Grover then QAOA -------------------------------------------------------
+# ---- GM-QAOA -------------------------------------------------------
 
 def tour_names(chosen):
     """Return the round trips in the order used by tour_prob of src/quantum/grover.py."""
@@ -287,10 +287,10 @@ def quantum(tours, lengths, frames, names, how, legs, noisy=None):
         towards(before, after, QAOA_STEPS, f"Stage 2 · {after['label']}: likely routes stay, "
                 "unlikely ones shrink", "qaoa")
 
-    title, end = "Grover then QAOA", frames[-1]
+    title, end = "GM-QAOA", frames[-1]
     if noisy is not None:
         label, end = noisy
-        title = f"Grover then QAOA on {label}"
+        title = f"GM-QAOA on {label}"
         towards(frames[-1], end, NOISE_STEPS, f"Noise · {label}: gate errors move probability "
                 "away from the answer, to every bitstring", "qaoa")
     last = end["tour_prob"]

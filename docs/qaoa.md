@@ -466,7 +466,16 @@ apart, as in this example.
 
 **The code works for any k.** Every function takes the number of provinces as a
 parameter, and the web app passes the real number. GM-QAOA is limited to **k ≤ 4** by
-`MAX_K = 4`.
+`MAX_K = 4`, and the web app lets users choose at most that many provinces
+(`MAX_PROVINCES`), so GM-QAOA, and brute force as its classical reference, run on every
+trip.
+
+**Why not 5 or more.** k provinces need k² route qubits plus 2k helper qubits, and a
+simulator stores 2ⁿ numbers for n qubits: 24 qubits (0.27 GB) for k = 4, 35 qubits
+(550 GB) for k = 5, 48 qubits (4.5 million GB) for k = 6. Simulating only the route
+qubits, k = 5 would fit in memory (2²⁵ numbers) but one training run of about 800 cost
+evaluations would take hours to days. A real chip has enough qubits, but its noise
+already erases k = 3 ([noise.md](noise.md)).
 
 Runs with p = 2 (Siem Reap, then Battambang, then Kampot, then Kampong Cham added):
 

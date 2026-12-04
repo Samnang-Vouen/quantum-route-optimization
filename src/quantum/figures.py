@@ -226,7 +226,7 @@ def whole_circuit(distances, k, p):
         qc.append(_box(iteration, label), everything)
 
     U = grover.grover_circuit(k)  # the mixer needs the whole Grover circuit
-    qc.barrier(label="Stage 2: QAOA")
+    qc.barrier(label="Stage 2: cost + mixer")
     for layer in range(1, p + 1):
         gamma, beta = Parameter(f"γ{layer}"), Parameter(f"β{layer}")
         qc.append(_box(qaoa.cost_layer(gamma, distances, k), f"Cost({gamma.name})"), route)
@@ -234,9 +234,9 @@ def whole_circuit(distances, k, p):
 
     qc.barrier(label="Measure")
     qc.measure(route, result)
-    title = (f"The whole process as one circuit ({n} route qubits + {helpers} helpers): "
-             f"Grover, {iterations} iterations{_one_box(iterations)}, then QAOA, p = {p}, "
-             "then measure")
+    title = (f"GM-QAOA as one circuit ({n} route qubits + {helpers} helpers): "
+             f"Grover, {iterations} iterations{_one_box(iterations)}, then p = {p} rounds of "
+             "cost layer and Grover mixer, then measure")
     return "whole", title, _draw(qc, fold=-1)
 
 
@@ -322,7 +322,7 @@ def stages_chart(frames, order, labels, title):
     figure, axes = plt.subplots(1, 2, figsize=(10, 4.2), sharey=True,
                                 gridspec_kw={"width_ratios": [1, 2], "wspace": 0.06})
     figure.patch.set_facecolor(SURFACE)
-    names = ["Stage 1: Grover iteration", "Stage 2: QAOA improvement (best start)"]
+    names = ["Stage 1: Grover iteration", "Stage 2: cost + mixer, optimiser improvement (best start)"]
     for ax, stage, name, first in zip(axes, stages, names, (0, 1)):
         ax.set_facecolor(SURFACE)
         steps = range(first, first + len(stage))

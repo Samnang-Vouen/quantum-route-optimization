@@ -84,7 +84,7 @@ to meet them ([grover.md §4](grover.md#4-building-and-simulating)):
 
 ### The whole process as one circuit
 
-![Grover then QAOA as one circuit: stage 1, 7 Grover iterations; stage 2, two rounds of cost and mixer; then measure](images/connection/whole_circuit.png)
+![GM-QAOA as one circuit: stage 1, 7 Grover iterations; stage 2, two rounds of cost and mixer; then measure](images/connection/whole_circuit.png)
 
 This is the complete algorithm, from `|0…0⟩` to the measurement:
 
@@ -100,7 +100,7 @@ It is the same circuit as `qaoa.gm_qaoa_circuit(angles, p, U, distances, k)` wit
 Grover's circuit as U, which is the circuit the noise stage runs on FakeFez
 ([noise.md](noise.md)). Here Grover's iterations are drawn one by one; the sections below
 open up each box. `figures.whole_circuit` draws it, and the web app shows it in the
-"Grover then QAOA" tab, under the probabilities.
+"GM-QAOA" tab, under the probabilities.
 
 ### Why the 6 helper qubits run through the whole circuit
 
@@ -283,7 +283,7 @@ by a 512 × 512 matrix that is computed once.
 
 ## 7. The connection in the web app
 
-The **Grover then QAOA** tab shows both stages as one story:
+The **GM-QAOA** tab shows both stages as one story:
 
 - **Background run.** Pressing *Find routes* starts Grover and GM-QAOA in a separate
   worker process ([`web/quantum_job.py`](../web/quantum_job.py)). The rest of the page
@@ -292,16 +292,17 @@ The **Grover then QAOA** tab shows both stages as one story:
 - **One animation.** The job joins Grover's frames and QAOA's frames into one list.
   Because both stages use the same frame format (§2), the map animates stage 1 (all
   tours grow together) straight into stage 2 (the long tours shrink).
-- **Probabilities.** A chart and a table compare each tour **after Grover** and **after
-  GM-QAOA**, like the before-and-after chart in §5.
-- **The whole circuit.** Grover then QAOA as one circuit, for the provinces the user
+- **Probabilities.** A chart and a table compare each tour at **GM-QAOA's start (stage 1,
+  after Grover)** and in the **GM-QAOA result** (after the QAOA rounds), like the
+  before-and-after chart in §5.
+- **The whole circuit.** GM-QAOA as one circuit, for the provinces the user
   chose (§3). The detailed pictures of the oracle, diffuser, cost layer and mixer are in
   [grover.md](grover.md) and [qaoa.md](qaoa.md), not in the app.
-- **Compare tab.** Grover and Grover then QAOA next to every classical algorithm (brute
-  force, nearest neighbour, 2-opt): Grover's row shows it finds the valid routes but
-  ignores distances, and Grover then QAOA's row shows the route it picks and how often it
-  comes up. A chart of how the work grows with the number of provinces shows that, with
-  this encoding, Grover needs more steps than brute force
+- **Compare tab.** Only GM-QAOA is compared, because Grover is a part of it, not a
+  separate answer: first the classical algorithms, with brute force as the reference,
+  then brute force against GM-QAOA (route, chance of the shortest, time, growth). The
+  growth chart counts GM-QAOA's oracle calls per run, 2p + 1 = 5 times Grover's, and
+  shows that with this encoding they grow faster than brute force's routes
   ([grover.md §7](grover.md#does-grover-give-a-speedup-here); the whole comparison is in
   [compare.md](compare.md)).
 

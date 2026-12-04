@@ -29,14 +29,15 @@ if __name__ == "__mp_main__":
     logging.getLogger("streamlit.runtime.caching.cache_data_api").setLevel(logging.ERROR)
 
 from src import classical, data, scaling  # noqa: E402
-from src.quantum import figures, grover, noise, qaoa  # noqa: E402
-from web import convert, player, quantum_job  # noqa: E402
+from src.quantum import figures, grover, mitigation, noise, qaoa  # noqa: E402
+from web import compare_view, convert, player, quantum_job  # noqa: E402
 
 # Streamlit reruns this file when it changes, but keeps the modules it imports, so an
 # edit to the charts or the map code would need a restart of the app. These two are
 # plain drawing code (no state, no caches), so they are reloaded on every run.
 importlib.reload(figures)
 importlib.reload(convert)
+importlib.reload(compare_view)
 
 LAYERS = 2  # QAOA rounds (p)
 SHOW = 645  # height of the map (the player) in pixels; the left panel matches it
@@ -63,7 +64,10 @@ EXACT = ("brute_force",)  # always finds the shortest round trip
 ANIMATE = {"brute_force": 7}
 RUN = {"brute_force": 9}
 # The method buttons at the top: each one fills the left panel and the map.
-METHODS = ["Brute force", "Nearest neighbour", "2-opt", "Grover then QAOA", "Compare"]
+METHODS = ["Brute force", "Nearest neighbour", "2-opt", "GM-QAOA", "Compare"]
+# Provinces a user can pick: as many as GM-QAOA runs for, so every method (brute force
+# included) runs on every trip and the comparison is always complete.
+MAX_PROVINCES = qaoa.MAX_K
 ORANGE = "#F97316"
 
 # Page styling. Streamlit gives a container with key="x" the CSS class "st-key-x".
@@ -176,8 +180,8 @@ def tours(code, chosen):
     return solved
 
 
-# ---- Grover then QAOA, in the background ----------------------------------------
-# Grover then GM-QAOA, and the noise sweep, take a while, so they run in a worker process
+# ---- GM-QAOA, in the background ----------------------------------------
+# GM-QAOA, and the noise sweep, take a while, so they run in a worker process
 # (see quantum_job.py) that starts when Find routes is pressed. It keeps running when the page reruns or the
 # selection changes, and its result is saved to a file, so it is computed only once.
 
@@ -212,33 +216,41 @@ def quantum_jobs():
 
 
 # Two kinds of job, run one after the other in the same worker:
-#   "quantum": Grover then GM-QAOA, noiseless (quantum_job.compute)
-#   "noise":   every circuit on every device (quantum_job.compute_noise). It needs
-#              GM-QAOA's angles, so it is always submitted after "quantum".
-JOB_NAMES = {"quantum": "Grover then QAOA", "noise": "The noise sweep"}
-JOB_TIME = {"quantum": "3 or 4 provinces take about 15 seconds",
-            "noise": "2 provinces take under a minute; 3 provinces take about 5 to 8 "
-                     "minutes, because their 15-qubit circuits are simulated gate by gate "
-                     "with noise"}
+#   "quantum": GM-QAOA, noiseless (quantum_job.compute)
+#   "noise":   every circuit on ONE device (quantum_job.compute_noise), only for the
+#              devices the page shows. It needs GM-QAOA's angles, so it is always
+#              submitted after "quantum".
+JOB_NAMES = {"quantum": "GM-QAOA", "noise": "The noise simulation"}
+JOB_TIME = {"quantum": "about 15 s", "noise": "up to about 1 min per device"}
 
 
-def job_file(kind, chosen):
-    return QUANTUM_CACHE / f"{CODE}-{kind}-{'-'.join(chosen).replace(' ', '_')}.pkl"
+def device_key(device):
+    """A device as part of a file name: ideal, p1e-05, cz1e-05, FakeFez_10."""
+    if noise.two_qubit_p(device) is not None:
+        return f"cz{noise.two_qubit_p(device):g}"
+    if isinstance(device, str):
+        return device.replace("/", "_")
+    return f"p{device:g}"
 
 
-def _submit(pool, kind, chosen, path):
+def job_file(kind, chosen, device=None):
+    which = "" if device is None else f"-{device_key(device)}"
+    return QUANTUM_CACHE / f"{CODE}-{kind}{which}-{'-'.join(chosen).replace(' ', '_')}.pkl"
+
+
+def _submit(pool, kind, chosen, path, device):
     if kind == "quantum":
         return pool.submit(quantum_job.compute, chosen, LAYERS, path)
-    return pool.submit(quantum_job.compute_noise, chosen, LAYERS, path,
+    return pool.submit(quantum_job.compute_noise, chosen, LAYERS, device, path,
                        job_file("quantum", chosen))
 
 
-def start_job(kind, chosen, retry=False):
+def start_job(kind, chosen, retry=False, device=None):
     """Start a job in the background unless it is saved, running or waiting.
 
     retry: also start again after a failed run (Find routes was pressed).
     """
-    path = job_file(kind, chosen)
+    path = job_file(kind, chosen, device)
     if path.exists():
         return
     jobs = quantum_jobs()
@@ -248,10 +260,10 @@ def start_job(kind, chosen, retry=False):
             return
         try:
             try:
-                future = _submit(jobs["pool"], kind, chosen, path)
+                future = _submit(jobs["pool"], kind, chosen, path, device)
             except BrokenProcessPool:  # an earlier run crashed the worker: start a new one
                 jobs["pool"] = new_pool()
-                future = _submit(jobs["pool"], kind, chosen, path)
+                future = _submit(jobs["pool"], kind, chosen, path, device)
         except (EOFError, OSError) as error:
             # The fork server is gone, and this process can no longer start a new one
             # safely (see WORKERS). Show it as a failed run instead of crashing the page.
@@ -262,10 +274,10 @@ def start_job(kind, chosen, retry=False):
         jobs["runs"][path] = {"future": future, "started": None}
 
 
-def job_state(kind, chosen):
+def job_state(kind, chosen, device=None):
     """Return ("done", result), ("running", seconds so far), ("waiting", None),
     ("failed", error) or ("unknown", None)."""
-    path = job_file(kind, chosen)
+    path = job_file(kind, chosen, device)
     if path.exists():
         return "done", pickle.loads(path.read_bytes())
     run = quantum_jobs()["runs"].get(path)
@@ -283,18 +295,43 @@ def job_state(kind, chosen):
 
 
 @st.fragment(run_every=2)
-def wait_for_job(kind, chosen):
+def wait_for_job(kind, chosen, device=None):
     """Check the background run every 2 s; when it ends, rerun the whole page so that
     the result shows everywhere it is used."""
-    state, value = job_state(kind, chosen)
+    state, value = job_state(kind, chosen, device)
     name = JOB_NAMES[kind]
+    if device is not None:
+        name += f" ({noise.device_label(device)})"
     if state in ("done", "failed"):
         st.rerun()
     elif state == "waiting":
-        st.info(f"{name} is waiting for an earlier run to finish. This fills in by itself.")
+        st.info(f"{name} is waiting in line…")
     else:
-        st.info(f"{name} is running in the background ({value or 0:.0f} s so far; "
-                f"{JOB_TIME[kind]}). Explore the other tabs meanwhile: this fills in by itself.")
+        st.info(f"{name} is running… {value or 0:.0f} s ({JOB_TIME[kind]})")
+
+
+def noise_result(chosen, devices, mitigate, retry=False):
+    """Start the noise jobs for these devices (and, with mitigation, each one's noisier
+    partner for ZNE) and return (state, value): ("done", the merged result, mitigated
+    if asked), ("failed", error) or ("running", the device still being computed)."""
+    needed = list(devices)
+    if mitigate:
+        needed += [noise.noisier(d) for d in devices if noise.noisier(d) is not None]
+    needed = list(dict.fromkeys(needed))
+    for device in needed:  # all in line at once: the worker runs them one by one
+        start_job("noise", chosen, retry, device)
+    results = []
+    for device in needed:
+        state, value = job_state("noise", chosen, device)
+        if state == "failed":
+            return "failed", value
+        if state != "done":
+            return "running", device
+        results.append(value)
+    merged = noise.merge(results)
+    if mitigate:
+        merged = noise.mitigated(merged, *quantum_job._table(chosen))
+    return "done", merged
 
 
 # Qiskit's compiled core crashes (segmentation fault) when circuits are built in many
@@ -312,7 +349,7 @@ def _draw(circuits):
 
 @st.cache_data(show_spinner="Drawing the whole circuit…", persist="disk")
 def whole_picture(code, chosen):
-    """Return (title, PNG bytes): Grover then QAOA as one circuit."""
+    """Return (title, PNG bytes): GM-QAOA as one circuit."""
     names = [data.START, *chosen]
     table = distances().loc[names, names]
     _, title, image = qiskit_thread().submit(
@@ -328,8 +365,12 @@ def show(player_dict):
               alt=f"Animated map: {player_dict['title']}")
 
 
+START_LABEL, FINAL_LABEL = "GM-QAOA start (stage 1)", "GM-QAOA result"
+
+
 def probabilities(result):
-    """Show each tour's probability after Grover and after GM-QAOA: a chart and a table."""
+    """Show each tour's probability at GM-QAOA's start (stage 1, every valid route equally
+    likely) and at its end (after the optimised QAOA rounds): a chart and a table."""
     tours, lengths = result["tours"], result["lengths"]
     order = sorted(range(len(tours)), key=lambda j: lengths[j])  # shortest first, as in the map
     letter = {j: chr(65 + n) for n, j in enumerate(order)}
@@ -341,20 +382,18 @@ def probabilities(result):
 
     rows = [f"{letter[j]} · {lengths[j]:,.0f} km" for j in order] + ["Invalid bitstrings"]
     chart = figures.probability_chart(
-        rows, {"After Grover": column(after_grover), "After GM-QAOA": column(after_qaoa)},
+        rows, {START_LABEL: column(after_grover), FINAL_LABEL: column(after_qaoa)},
         "Probability of measuring each tour")
     st.image(figures.png(chart, WEB_DPI))
     st.dataframe(pd.DataFrame({
         "Tour": [letter[j] for j in order] + ["–"],
         "Route": [convert.arrow(tours[j]) for j in order] + ["not a route"],
         "Length (km)": [round(lengths[j], 1) for j in order] + [None],
-        "After Grover": [f"{p:.2%}" for p in column(after_grover)],
-        "After GM-QAOA": [f"{p:.2%}" for p in column(after_qaoa)],
+        START_LABEL: [f"{p:.2%}" for p in column(after_grover)],
+        FINAL_LABEL: [f"{p:.2%}" for p in column(after_qaoa)],
     }), hide_index=True)
-    st.caption("A tour is a route together with the same route driven backwards. Invalid "
-               "bitstrings are qubit patterns that are not routes. The probabilities shown are "
-               "exact, from the simulator. The QAOA optimiser itself only saw "
-               f"{qaoa.TRAIN_SHOTS:,} measured shots per step, as it would on a real device.")
+    st.caption("A tour = a route and the same route backwards. Stage 1 makes every route "
+               "equally likely; the QAOA rounds then move the probability to the shortest.")
 
 
 def not_run_reason(name, k):
@@ -370,19 +409,18 @@ def round_trip(name, result, names, legs):
     st.subheader(title)
     st.write(how)
     if result is None:
-        st.info(f"{title} is not run for {k} provinces: {not_run_reason(name, k)}. "
-                f"It runs for up to {RUN[name]} provinces.")
+        st.info(f"Not run for {k} provinces (max {RUN[name]}).")
         return None
     c1, c2 = st.columns(2)
     c1.metric("Route length", convert.km(result["best_cost_km"]))
     c2.metric(count_label, f"{result['evaluations']:,}")
     st.write(convert.arrow(result["best_route"]))
-    st.caption(f"Time: {duration(result.get('solve_ms', result['runtime_ms']))}.")
+    st.caption(f"Time: {duration(result.get('solve_ms', result['runtime_ms']))} · "
+               "press ▶ Play on the map to watch it." if result["frames"] else
+               f"Time: {duration(result.get('solve_ms', result['runtime_ms']))}")
     if result["frames"]:
-        st.caption("Press ▶ Play on the map to watch it step by step.")
         return animated(result, names, legs)
-    st.info(f"{k} provinces need too many steps to animate (up to {ANIMATE[name]} "
-            "provinces are animated), so only the answer is shown.")
+    st.caption("Too many steps to animate: only the answer is shown.")
     return convert.best_route(
         title, how, result["best_route"], names,
         [["Route length", convert.km(result["best_cost_km"])],
@@ -397,24 +435,30 @@ def shortest_known(solved):
     return None, None
 
 
+COMPLEXITY = {  # time complexity in the number of provinces k (p: QAOA rounds)
+    "brute_force": "O(k!)",
+    "nearest_neighbour": "O(k²)",
+    "two_opt": "O(k²) per pass",
+    "gm_qaoa": "O(p · √(2^(k²) / k!)) per run",
+}
 GROWS = {  # how the work grows with the number of provinces k
     "brute_force": "k! routes",
     "nearest_neighbour": "about k² / 2 distances",
     "two_opt": "about k² / 2 routes per pass",
-    "grover": "√(2^(k²) / k!) iterations on k² + 2k qubits",
     "gm_qaoa": "Grover's circuit 2p + 1 times per run, about 800 runs × 1,000 shots",
 }
 
 
 def duration(ms, simulated=False):
     """A time for the table. Quantum times are for simulating the circuit here."""
-    text = f"{ms:.2f} ms" if ms < 1 else f"{ms:,.0f} ms" if ms < 1000 else f"{ms / 1000:,.1f} s"
+    text = (f"{ms * 1000:,.1f} µs" if ms < 1 else f"{ms:,.0f} ms" if ms < 1000 else
+            f"{ms / 1000:,.1f} s")
     return text + (" (simulated)" if simulated else "")
 
 
 def compare_table(chosen, solved, quantum, sweep, device):
     """Return every algorithm in one table: the classical round-trip solvers, Grover,
-    and Grover then QAOA (ideal, and on the chosen device).
+    and GM-QAOA (ideal, and on the chosen device).
 
     quantum: the quantum result, COMPUTING while it runs, the error if it failed, or
     None if it is not run. sweep: the noise result, or None while it is not there.
@@ -463,21 +507,12 @@ def compare_table(chosen, solved, quantum, sweep, device):
         state = ("not run: would need " + qubits + " qubits" if quantum is None else
                  "computing…" if quantum is COMPUTING else
                  f"failed: {type(quantum).__name__}: {quantum}")
-        for algorithm, problem, key in (("Grover", "Find all valid routes", "grover"),
-                                        ("Grover then QAOA", "Round trip", "gm_qaoa")):
-            row(algorithm, "Quantum", problem, state, None, "–", "–", "–", "–", GROWS[key],
-                qubits)
+        row("GM-QAOA", "Quantum", "Round trip", state, None, "–", "–", "–", "–",
+            GROWS["gm_qaoa"], qubits)
     else:
-        grover_frames = [f for f in quantum["frames"] if f["stage"] == "grover"]
-        last_grover = grover_frames[-1]
-        row("Grover", "Quantum", "Find all valid routes",
-            (f"all {len(quantum['tours'])} tours equally likely" if len(quantum["tours"]) > 1
-             else "the only tour") + f" ({1 - last_grover['invalid_prob']:.1%} valid)", None, "– (ignores distances)",
-            "finds valid routes, not the shortest", f"{len(grover_frames) - 1} iterations",
-            duration(quantum["grover_ms"], True), GROWS["grover"], qubits, gates("Grover"))
         likely = quantum["frames"][-1]["tour_prob"]
         top = likely.index(max(likely))
-        row("Grover then QAOA", "Quantum", "Round trip", convert.arrow(quantum["tours"][top]),
+        row("GM-QAOA", "Quantum", "Round trip", convert.arrow(quantum["tours"][top]),
             quantum["lengths"][top], verdict(quantum["lengths"][top]),
             f"{likely[top]:.1%} of measurements give this tour (either direction)",
             f"{quantum['evaluations']:,} cost evaluations",
@@ -485,7 +520,7 @@ def compare_table(chosen, solved, quantum, sweep, device):
             qubits, gates("GM-QAOA"))
         if device != noise.IDEAL and sweep is not None:
             here = sweep["circuits"]["GM-QAOA"]["devices"][device]
-            name = f"Grover then QAOA on {noise.device_label(device)}"
+            name = f"GM-QAOA on {device_name(sweep, device)}"
             if here["tied"]:
                 row(name, "Quantum", "Round trip", "every tour equally likely", None, "No",
                     "random: noise erased the result", "same circuit", "–", GROWS["gm_qaoa"],
@@ -501,161 +536,253 @@ def compare_table(chosen, solved, quantum, sweep, device):
     return pd.DataFrame(rows)
 
 
-def compare_chart(chosen, solved, quantum, sweep, device):
+def compare_chart(chosen, solved, quantum, sweep, device, only=None):
     """Each algorithm's chance of giving the shortest route, as a picture (PNG bytes),
-    or None when no exact solver ran (then the shortest route is not known)."""
+    or None when no exact solver ran (then the shortest route is not known).
+    only: the classical solvers to draw (default: all that ran)."""
     _, exact = shortest_known(solved)
     if exact is None:
         return None
     shortest = exact["best_cost_km"]
     bars = []
     for name, result in solved.items():  # deterministic: the same answer on every run
-        if result is not None:
+        if result is not None and (only is None or name in only):
             right = result["best_cost_km"] <= shortest + qaoa.TIE_KM
             bars.append((ROUND_TRIPS[name][0], 1.0 if right else 0.0, "classical",
                          "always" if right else "never: it always returns a longer route"))
     random_level = None
     if isinstance(quantum, dict):
         best_tours = [j for j, km in enumerate(quantum["lengths"]) if km <= shortest + qaoa.TIE_KM]
-        after_grover = [f for f in quantum["frames"] if f["stage"] == "grover"][-1]
-        bars.append(("Grover", sum(after_grover["tour_prob"][j] for j in best_tours), "quantum",
-                     "per measurement: an equal share, it ignores distances"))
-        bars.append(("Grover then QAOA", quantum["frames"][-1]["p_optimal"], "quantum",
+        bars.append(("GM-QAOA", quantum["frames"][-1]["p_optimal"], "quantum",
                      "per measurement"))
         k = len(chosen)
         random_level = 2 * len(best_tours) / 2 ** (k * k)  # a random bitstring is a shortest route
+        if sweep is not None and sweep.get("mitigated") and device != noise.IDEAL:
+            random_level = sweep["baseline"]["p_optimal"]  # a random valid route
         if device != noise.IDEAL and sweep is not None:
             here = sweep["circuits"]["GM-QAOA"]["devices"][device]
             kind = "noise" if erased(sweep, device) else "quantum"
-            bars.append((f"… on {noise.device_label(device)}", here["p_optimal"], kind,
+            bars.append((f"… on {device_name(sweep, device)}", here["p_optimal"], kind,
                          "random: noise erased the result" if kind == "noise" else "per measurement"))
     return figures.png(figures.compare_chart(bars, random_level,
                                              "Chance of getting the shortest route"), WEB_DPI)
 
 @st.cache_data(show_spinner="Measuring how the work grows…", persist="disk")
+def scaling_work(code, chosen):
+    """{series: {k: steps}} for trips that grow from the chosen provinces. GM-QAOA runs
+    Grover's circuit 2p + 1 times per run (once to start, then U-dagger and U in every
+    mixer), so its oracle calls per run are (2p + 1) times Grover's."""
+    work = scaling.work(list(chosen), distances())
+    uses = 2 * LAYERS + 1
+    work["gm_qaoa"] = {k: uses * v for k, v in work["grover"].items()}
+    work["gm_qaoa_ideal"] = {k: uses * v for k, v in work["grover_ideal"].items()}
+    return work
+
+
+@st.cache_data(show_spinner="Measuring how the work grows…", persist="disk")
 def scaling_picture(code, chosen):
     """PNG of the scaling chart for trips that grow from the chosen provinces."""
-    work = scaling.work(list(chosen), distances())
-    return figures.png(figures.scaling_chart(
+    work = scaling_work(code, chosen)
+    return figures.png(compare_view.scaling_chart(
         work, len(chosen), qaoa.MAX_K, "How the work grows with the number of provinces"),
         WEB_DPI)
 
 
-def compare_tab(chosen, solved, quantum, sweep, device):
-    """Every classical and quantum algorithm side by side: a table, a chart, and what
-    the comparison shows."""
-    device_badge(device)
-    if isinstance(quantum, dict) and sweep is not None:
-        label = noise.device_label(device)
-        st.subheader("Every tour: classical vs Grover then QAOA (ideal and noisy)")
-        st.image(tour_histogram(sweep, device, solved))
-        classical = ("Classical algorithms are deterministic: each one always returns the same "
-                     "route, so it is 100% on that tour. When two tours have the same length, "
-                     "both are the shortest, and different algorithms may return different "
-                     "ones. ")
-        if device == noise.IDEAL:
-            st.caption(classical + "The ideal quantum simulator puts almost all the probability "
-                       "on the shortest tour. Choose Depolarizing gate noise or FakeFez in the "
-                       "device box to see the same circuit with noise next to it.")
-        else:
+def compare_rows(chosen, solved, quantum, sweep, device):
+    """One dict per algorithm for the scorecard and the charts: name, kind (classical,
+    quantum or noise), km (the route it returns), steps (its basic steps until it
+    finished), chance (of the shortest route), ms,
+    simulated, complexity, and a note where a value is missing. Also returns the
+    shortest length, or None when no exact solver ran."""
+    k = len(chosen)
+    _, exact = shortest_known(solved)
+    shortest = exact["best_cost_km"] if exact else None
+    rows = []
+    for name, (title, _, count_label, _) in ROUND_TRIPS.items():
+        result = solved[name]
+        if result is None:
+            rows.append({"key": name, "name": title, "kind": "classical", "km": None, "chance": None,
+                         "steps": "not run",
+                         "ms": None, "simulated": False, "complexity": COMPLEXITY[name],
+                         "note": f"not run: {not_run_reason(name, k)}", "time_note": "not run"})
+            continue
+        right = shortest is not None and result["best_cost_km"] <= shortest + qaoa.TIE_KM
+        rows.append({"key": name, "name": title, "kind": "classical", "km": result["best_cost_km"],
+                     "chance": None if shortest is None else float(right),
+                     "steps": f"{result['evaluations']:,} {count_label.lower()}",
+                     "ms": result.get("solve_ms", result["runtime_ms"]), "simulated": False,
+                     "complexity": COMPLEXITY[name]})
+    if isinstance(quantum, dict):
+        best = ([j for j, km in enumerate(quantum["lengths"]) if km <= shortest + qaoa.TIE_KM]
+                if shortest is not None else [])
+        likely = quantum["frames"][-1]["tour_prob"]
+        top = likely.index(max(likely))
+        rows.append({"name": "GM-QAOA", "kind": "quantum", "km": quantum["lengths"][top],
+                     "steps": f"{quantum['evaluations']:,} cost evaluations",
+                     "chance": quantum["frames"][-1]["p_optimal"] if best else None,
+                     "ms": quantum["grover_ms"] + quantum["qaoa_ms"], "simulated": True,
+                     "complexity": COMPLEXITY["gm_qaoa"]})
+        if device != noise.IDEAL and sweep is not None:
             here = sweep["circuits"]["GM-QAOA"]["devices"][device]
-            st.caption(
-                classical + f"Grover then QAOA is shown twice: without noise and on {label} "
-                f"(the last bar). Noise does not change any route's length: it moves "
-                f"probability away from the shortest tour to the other tours and to invalid "
-                f"bitstrings (here {pct(here['invalid_prob'])} of measurements are not a "
-                "route at all)." + (" On this device the result is erased: every bitstring "
-                "is about equally likely." if erased(sweep, device) else ""))
-    elif isinstance(quantum, dict) and len(chosen) <= qaoa.MAX_K:
-        st.caption("The histogram of every tour, ideal vs noisy, appears here when the noise "
-                   "sweep has finished.")
-    st.subheader("All algorithms compared")
-    st.dataframe(compare_table(chosen, solved, quantum, sweep, device), hide_index=True)
-    st.caption(
-        "Round trip: start and end in Phnom Penh, visit every chosen province. 'Work done' "
-        "counts different things for each algorithm, so it is not one scale. Classical times are measured without recording the animation. "
-        "Quantum times are for simulating the circuits on this computer, not for running "
-        "them on a quantum computer.")
-    st.subheader("Chance of getting the shortest route")
-    chart = compare_chart(chosen, solved, quantum, sweep, device)
-    if chart is None:
-        st.info(f"With {len(chosen)} provinces brute force does not run, so the shortest route "
-                "is not known and the chances cannot be compared.")
-    else:
-        st.image(chart)
-        st.caption(
-            "Classical algorithms are deterministic: they give the same answer on every run, "
-            "so their chance is 100% (they always return the shortest route) or 0% (they "
-            "always return a longer one). A quantum algorithm gives a different route on each "
-            "measurement: its bar is the chance that one measurement is the shortest tour (in "
-            "either direction). Grover does not look at distances, so it gives every tour the "
-            "same share. Random guessing is the chance that a random bitstring is the shortest "
-            "route.")
-    st.subheader("How the work grows with the number of provinces")
-    st.image(scaling_picture(CODE, chosen))
-    st.caption(
-        "Work is counted in each algorithm's own basic step (a route tried, a distance "
-        "compared, a route scored, an oracle call), not in seconds: the quantum times in this "
-        "app are simulation times on a laptop. Brute force and both Grover lines come from "
-        "their exact formulas; nearest neighbour and 2-opt were run on trips that start with "
-        "your provinces and add the nearest others. The log scale means each grid line is "
-        "100 times the one below.")
-    st.markdown(
-        "**What the growth shows**\n"
-        "- **Grover in this project grows faster than brute force.** It searches all "
-        "2^(k²) qubit patterns, of which only k! are routes, so it needs about "
-        "√(2^(k²) / k!) oracle calls: 41 for 4 provinces (brute force: 24), and 464 billion "
-        "for 10 (brute force: 3.6 million). There is no quantum advantage with this encoding.\n"
-        "- **The textbook quadratic speedup needs a better encoding** (dashed line, theory "
-        "only): if each route were one qubit pattern, Grover would need about π/4 · √(k!) "
-        "oracle calls, far fewer than brute force's k!. Even then each call is a large "
-        "circuit, and noise erases the result on today's hardware.\n"
-        "- **Smart classical methods stay far cheaper.** Nearest neighbour and 2-opt grow "
-        "only like k², at the price of not always finding the shortest route.")
-    lines = [
-        "- **Brute force is exact:** it tries all k! routes, so it always returns the "
-        f"shortest round trip, but k! grows so fast that it stops at {RUN['brute_force']} "
-        "provinces here.",
-        "- **Nearest neighbour and 2-opt are fast but not guaranteed.** Nearest neighbour "
-        "builds one route greedily; 2-opt starts from the given order and keeps reversing "
-        "parts of the route while that helps. Both run for any number of provinces.",
-        "- **Grover does not look at distances.** It turns 2^(k²) qubit patterns into "
-        "(almost) only valid routes, all equally likely. Choosing the shortest is QAOA's "
-        "job.",
-        "- **Grover then QAOA gives a probability, not a certainty.** Each measurement "
-        "returns one route; the shortest comes up most often, so a quantum computer would "
-        "be run many times and the most frequent answer kept.",
-    ]
-    if sweep is not None:
-        gm = sweep["circuits"]["GM-QAOA"]
-        fez = gm["devices"][noise.FEZ]
-        lines.append(
-            f"- **On today's hardware the quantum answer is lost.** The circuit needs "
-            f"{gm['cost']['two_qubit']:,} two-qubit gates on FakeFez; there, the chance of "
-            f"the shortest tour is {pct(fez['p_optimal'])}, against "
-            f"{pct(sweep['baseline']['p_optimal'])} for random guessing.")
-    st.markdown("**What the comparison shows**\n" + "\n".join(lines))
+            rows.append({"name": f"GM-QAOA on {device_name(sweep, device)}",
+                         "kind": "noise" if erased(sweep, device) else "quantum",
+                         "km": None if here["tied"] else here["top_km"],
+                         "steps": "same as GM-QAOA",
+                         "chance": here["p_optimal"] if best else None, "ms": None,
+                         "simulated": True, "complexity": COMPLEXITY["gm_qaoa"],
+                         "note": "every tour equally likely (random)",
+                         "time_note": "same circuit as GM-QAOA"})
+    return rows, shortest
+
+
+def scorecard(rows, shortest):
+    """The rows as a short table: one line per algorithm."""
+    return pd.DataFrame([{
+        "Algorithm": row["name"],
+        "Route (km)": "–" if row["km"] is None else f"{row['km']:,.1f}",
+        "Steps until done": row["steps"],
+        "Chance of shortest": "–" if row["chance"] is None else pct(row["chance"]),
+        "Time": "–" if row["ms"] is None else duration(row["ms"], row["simulated"]),
+        "Time complexity": row["complexity"],
+    } for row in rows])
+
+
+def growth_table(work, k):
+    """Work (basic steps) of each algorithm for your trip and for larger ones."""
+    names = {"brute_force": ("Brute force", "routes tried", COMPLEXITY["brute_force"]),
+             "nearest_neighbour": ("Nearest neighbour", "distances compared",
+                                   COMPLEXITY["nearest_neighbour"]),
+             "two_opt": ("2-opt", "routes scored", COMPLEXITY["two_opt"]),
+             "gm_qaoa": ("GM-QAOA (this project)", "oracle calls per run",
+                         COMPLEXITY["gm_qaoa"]),
+             "gm_qaoa_ideal": ("GM-QAOA (ideal encoding, theory)", "oracle calls per run",
+                               "O(p · √k!) per run")}
+    ks = sorted({x for x in (k, 5, 7, 10) if x in work["brute_force"]})
+
+    def steps(value):
+        return f"{value:,.0f}" if value < 1e9 else f"{value:.1e}"
+
+    return pd.DataFrame([{"Algorithm": title, "Counts": unit, "Time complexity": big_o,
+                          **{f"k = {x}" + (" (yours)" if x == k else ""): steps(work[name][x])
+                             for x in ks}}
+                         for name, (title, unit, big_o) in names.items()])
+
+
+def best_classical(rows):
+    """The classical reference for GM-QAOA: brute force, the only classical method that
+    is guaranteed to find the shortest route (exact search, like GM-QAOA). If it did
+    not run, the shortest route of the others, then the fastest. None if none ran."""
+    ran = [r for r in rows if r["kind"] == "classical" and r["km"] is not None]
+    if not ran:
+        return None
+    exact = next((r for r in ran if r.get("key") in EXACT), None)
+    if exact is not None:
+        return exact
+    shortest = min(r["km"] for r in ran)
+    return min((r for r in ran if r["km"] <= shortest + qaoa.TIE_KM), key=lambda r: r["ms"])
+
+
+def compare_tab(chosen, solved, quantum, sweep, device):
+    """First the classical algorithms and the best of them, then the best classical
+    against GM-QAOA: a table, then one tab each for distance, probability, time and
+    growth."""
+    device_badge(device, bool(sweep and sweep.get("mitigated")))
+    rows, shortest = compare_rows(chosen, solved, quantum, sweep, device)
+    classical = [r for r in rows if r["kind"] == "classical"]
+    quantum_rows = [r for r in rows if r["kind"] != "classical"]
+    best = best_classical(rows)
+
+    st.subheader("1. Classical algorithms")
+    st.dataframe(scorecard(classical, shortest), hide_index=True)
+    if best is not None:
+        exact = best.get("key") in EXACT
+        st.success(f"**Best classical: {best['name']}**: "
+                   + ("guaranteed shortest route, " if exact else "")
+                   + f"{best['km']:,.1f} km, {best['steps']}, {duration(best['ms'])}.",
+                   icon=":material/trophy:")
+        faster = [r for r in classical if r is not best and r["km"] is not None
+                  and abs(r["km"] - best["km"]) <= qaoa.TIE_KM]
+        if exact and faster:
+            st.caption(" and ".join(r["name"] for r in faster) + " found the same route "
+                       f"here, but {'is' if len(faster) == 1 else 'are'} not guaranteed to "
+                       "on other trips.")
+
+    st.subheader("2. Best classical vs GM-QAOA")
+    if not quantum_rows:
+        st.info(f"GM-QAOA runs for up to {qaoa.MAX_K} provinces." if len(chosen) > qaoa.MAX_K
+                else "GM-QAOA is still running…")
+    versus = ([best] if best else []) + quantum_rows
+    st.dataframe(scorecard(versus, shortest), hide_index=True)
+    if isinstance(quantum, dict) and sweep is None and len(chosen) <= qaoa.MAX_K:
+        st.caption("The noisy GM-QAOA row appears when the noise simulation finishes.")
+    distance_tab, chance_tab, time_tab, growth_tab = st.tabs(
+        ["Distance", "Probability", "Time", "Growth"])
+    with distance_tab:
+        if shortest is None:
+            st.info("Shortest route unknown (brute force not run).")
+        else:
+            st.image(figures.png(compare_view.distance_chart(versus, shortest), WEB_DPI))
+            st.caption("GM-QAOA: its most likely route.")
+    with chance_tab:
+        keep = {best["key"]} if best else set()
+        chart = compare_chart(chosen, solved, quantum, sweep, device, only=keep)
+        if chart is None:
+            st.info("Shortest route unknown (brute force not run).")
+        else:
+            st.image(chart)
+            st.caption("A classical algorithm gives the same route every run (100% or 0%); "
+                       "GM-QAOA gives a different route per measurement.")
+        if isinstance(quantum, dict) and sweep is not None:
+            st.image(tour_histogram(sweep, device, {k: v for k, v in solved.items()
+                                                    if k in keep}))
+    with time_tab:
+        st.image(figures.png(compare_view.time_chart(versus, duration), WEB_DPI))
+        st.caption("GM-QAOA's time is for simulating it on this computer, not for running "
+                   "it on a quantum computer.")
+    with growth_tab:
+        st.image(scaling_picture(CODE, chosen))
+        st.dataframe(growth_table(scaling_work(CODE, chosen), len(chosen)), hide_index=True)
+        st.caption("Work = each algorithm's basic step, not seconds. Log scale.")
+    with st.expander("All details"):
+        st.dataframe(compare_table(chosen, solved, quantum, sweep, device), hide_index=True)
+    lines = []
+    if best is not None:
+        lines.append(f"- **{best['name']}** is the classical reference: it tries every "
+                     f"route, so {best['km']:,.1f} km is guaranteed shortest "
+                     f"({duration(best['ms'])})." if best.get("key") in EXACT else
+                     f"- **{best['name']}** is the best classical algorithm here: "
+                     f"{best['km']:,.1f} km in {duration(best['ms'])}.")
+    gm = next((r for r in quantum_rows if r["name"] == "GM-QAOA"), None)
+    if gm is not None and best is not None:
+        same = abs(gm["km"] - best["km"]) <= qaoa.TIE_KM
+        lines.append(f"- **GM-QAOA** {'finds the same route' if same else 'finds a longer route'}"
+                     + (f" with {pct(gm['chance'])} chance per measurement" if gm["chance"]
+                        is not None else "")
+                     + f", but takes {duration(gm['ms'], True)} and its work grows faster "
+                       "than brute force with this encoding.")
+    if sweep is not None and noise.FEZ in sweep["circuits"]["GM-QAOA"]["devices"]:
+        fez = sweep["circuits"]["GM-QAOA"]["devices"][noise.FEZ]
+        lines.append(f"- **On today's hardware (FakeFez)** the quantum answer is lost: "
+                     f"{pct(fez['p_optimal'])} vs {pct(sweep['baseline']['p_optimal'])} "
+                     "random.")
+    if lines:
+        st.markdown("**Summary**\n" + "\n".join(lines))
 
 
 def one_tour_notice(tours):
     """With 1 or 2 provinces there is only one tour, so there is nothing to optimise."""
     if len(tours) == 1:
-        st.info("With this few provinces there is only one tour (a route and the same route "
-                "backwards), so QAOA has nothing to choose between: 'shortest tour' is the "
-                "same as 'any valid route'. Choose 3 provinces to see QAOA optimise.")
+        st.info("Only one tour is possible: choose 3 provinces to see GM-QAOA optimise.")
 
 
 def quantum_player(result, names, legs, noisy=None):
-    """The map for Grover then QAOA: the animation of the ideal simulator.
+    """The map for GM-QAOA: the animation of the ideal simulator.
 
     noisy: optional (device label, GM-QAOA's numbers on that device): the animation
     then ends on that device instead of the ideal simulator."""
-    how = ("Grover makes every valid route equally likely, then QAOA moves the "
-           "probability to the shortest one. Drawn length and width show probability: "
-           "no route is visited before another.")
+    how = "Line width = probability of each route."
     if noisy is not None:
-        how += (f" The last steps add the noise of {noisy[0]}: the same circuit, measured on "
-                "that device.")
+        how += f" Ends with the noise of {noisy[0]}."
     return convert.quantum(result["tours"], result["lengths"], result["frames"], names, how,
                            legs, noisy)
 
@@ -665,23 +792,21 @@ def quantum_details(result, chosen):
     one_tour_notice(result["tours"])
     st.subheader("Probabilities")
     probabilities(result)
-    st.subheader("The whole circuit: Grover, then QAOA")
+    st.subheader("The whole GM-QAOA circuit")
     title, image = whole_picture(CODE, chosen)
-    st.caption(f"{title}. Stage 1 (Grover) finds all possible routes: every valid route "
-               "ends up equally likely. Stage 2 (QAOA) finds the shortest one: each round "
-               "is a cost layer (phase by route length) and a Grover mixer. The angles γ "
-               "and β are chosen by the optimiser.")
+    st.caption("Stage 1: Grover (all routes equally likely). "
+               "Stage 2: cost layer + Grover mixer (moves probability to the shortest).")
     st.image(image)
 
 
 # ---- noise and the fake device ---------------------------------------------------
-# The noise job computes every device once (noise.sweep), so choosing a device in the
-# sidebar only picks numbers that are already there: switching is instant. Nothing here
-# runs Qiskit; it only reads the saved results.
+# A device is computed when it is first chosen (one noise job per device, see
+# noise_result) and saved, so choosing it again is instant. Nothing here runs Qiskit;
+# it only reads the saved results.
 
 DEVICE_KINDS = {"Ideal (no noise)": "ideal", "Depolarizing gate noise": "depol",
-                "FakeFez (IBM Heron)": "fake"}
-BADGE = {"ideal": "green", "depol": "orange", "fake": "red"}
+                "Two-qubit gate noise": "twoq", "FakeFez (IBM Heron)": "fake"}
+BADGE = {"ideal": "green", "depol": "orange", "twoq": "violet", "fake": "red"}
 
 
 def pct(value):
@@ -692,11 +817,8 @@ def pct(value):
 
 def device_kind(device):
     return ("ideal" if device == noise.IDEAL else
-            "fake" if noise.fez_scale(device) is not None else "depol")
-
-
-FEZ_CHOICES = {"Today (as measured)": noise.FEZ, "Errors ÷ 10 (future chip)": "FakeFez/10",
-               "Errors ÷ 100 (future chip)": "FakeFez/100"}
+            "fake" if noise.fez_scale(device) is not None else
+            "twoq" if noise.two_qubit_p(device) is not None else "depol")
 
 
 def keep(key):
@@ -715,40 +837,46 @@ def pick_device():
     Returns a noise device key."""
     restore("device_kind")
     restore("device_p")
-    restore("device_fez")
+    restore("device_p2")
+    restore("mitigate")
     with st.container(key="device_box"):
         st.markdown("**Quantum device (noise)**")
         kind = DEVICE_KINDS[st.radio("Run the quantum circuits on", list(DEVICE_KINDS),
                                      key="device_kind", on_change=keep, args=("device_kind",))]
-        p, fez = None, noise.FEZ
-        if kind == "ideal":
-            st.caption("A perfect quantum computer: no errors.")
-        elif kind == "depol":
+        p = None
+        if kind == "depol":
             st.session_state.setdefault("device_p", 1e-5)
             p = st.select_slider("Error per gate, p", options=noise.LEVELS,
                                  format_func=lambda x: f"{x:g}", key="device_p",
                                  on_change=keep, args=("device_p",))
-            st.caption("After every sx, x and cz gate, the qubits it touched become random with "
-                       "probability p. rz has no error: on IBM hardware it is a frame change, not "
-                       "a pulse. The best chips today have p around 0.001 to 0.005; smaller p "
-                       "stands for future, better chips. To see the result fade step by step, "
-                       "try p from 0.00001 to 0.001 with 2 provinces, or from 0.000001 to "
-                       "0.0001 with 3.")
-        else:
-            fez = FEZ_CHOICES[st.radio("Error rates", list(FEZ_CHOICES), key="device_fez",
-                                       on_change=keep, args=("device_fez",))]
-            st.caption("A copy of IBM's 156-qubit Heron chip: its measured gate errors, T1/T2 "
-                       "relaxation and readout errors, and its wiring (qubits only talk to "
-                       "neighbours, so the compiler adds extra gates). The future versions "
-                       "divide every error by 10 or 100 and make T1/T2 that much longer.")
-        st.caption("Every device is computed once in the background after Grover then QAOA, "
-                   "so switching here is instant.")
-    return {"ideal": noise.IDEAL, "depol": p, "fake": fez}[kind]
+            st.caption("Every gate can fail with probability p. Today's chips: p ≈ 0.001.")
+        elif kind == "twoq":
+            st.session_state.setdefault("device_p2", 1e-5)
+            p = st.select_slider("Error per two-qubit gate, p", options=noise.LEVELS,
+                                 format_func=lambda x: f"{x:g}", key="device_p2",
+                                 on_change=keep, args=("device_p2",))
+            st.caption("Only two-qubit gates can fail. Today's chips: p ≈ 0.001.")
+        elif kind == "fake":
+            st.caption("IBM Heron chip with today's measured error rates.")
+        mitigate = st.checkbox(
+            "Apply noise mitigation", key="mitigate", disabled=kind == "ideal",
+            on_change=keep, args=("mitigate",),
+            help="Readout correction (FakeFez only), zero-noise extrapolation (ZNE) and "
+                 "post-selection on valid routes. See docs/mitigation.md.")
+    device = {"ideal": noise.IDEAL, "depol": p, "twoq": (noise.TWO_QUBIT, p),
+              "fake": noise.FEZ}[kind]
+    return device, bool(mitigate) and device != noise.IDEAL
 
 
-def device_badge(device):
-    st.badge(f"Device: {noise.device_label(device)}", icon=":material/memory:",
-             color=BADGE[device_kind(device)])
+def device_badge(device, mitigate=False):
+    st.badge(f"Device: {noise.device_label(device)}" + (" + mitigation" if mitigate else ""),
+             icon=":material/memory:", color=BADGE[device_kind(device)])
+
+
+def device_name(sweep, device):
+    """The device's label, marked when the numbers are mitigated."""
+    return noise.device_label(device) + (" (mitigated)" if sweep and sweep.get("mitigated")
+                                         else "")
 
 
 CLASSICAL_COLOURS = ["#1baf7a", "#8b5cf6", "#c99a06"]  # brute force, nearest neighbour, 2-opt
@@ -760,7 +888,7 @@ def same_tour(route, tour):
 
 
 def tour_histogram(sweep, device, solved=None):
-    """PNG: Grover then GM-QAOA's probability of measuring each tour (shortest first)
+    """PNG: GM-QAOA's probability of measuring each tour (shortest first)
     and of an invalid bitstring, ideal next to the chosen device (ideal only for the
     ideal device).
 
@@ -784,46 +912,52 @@ def tour_histogram(sweep, device, solved=None):
             series[row[0]] = [1.0 if same_tour(result["best_route"], tours[j]) else 0.0
                               for j in order] + [0.0]
             colours.append(colour)
-    series["Grover then QAOA, ideal"] = column(devices[noise.IDEAL])
+    series["GM-QAOA, ideal"] = column(devices[noise.IDEAL])
     colours.append(figures.SERIES[0])
     if device != noise.IDEAL:
-        series[f"Grover then QAOA, {noise.device_label(device)}"] = column(devices[device])
+        series[f"GM-QAOA, {device_name(sweep, device)}"] = column(devices[device])
         colours.append(figures.SERIES[1])
-    title = ("Probability of each tour: classical vs Grover then QAOA" if solved else
-             "After Grover then QAOA: probability of measuring each tour")
+    title = ("Probability of each tour: classical vs GM-QAOA" if solved else
+             "After GM-QAOA: probability of measuring each tour")
     chart = figures.probability_chart(rows + ["Invalid bitstrings"], series, title,
                                       colours=colours, label_all=bool(solved))
     return figures.png(chart, WEB_DPI)
 
 
 def erased(sweep, device):
-    """True when the device leaves GM-QAOA no better than about random guessing."""
-    here = sweep["circuits"]["GM-QAOA"]["devices"][device]["p_optimal"]
-    return here < 2 * sweep["baseline"]["p_optimal"]
+    """True when the device leaves GM-QAOA about as good as random guessing: less than
+    a tenth of the ideal's gain over random is left."""
+    devices = sweep["circuits"]["GM-QAOA"]["devices"]
+    here, ideal = devices[device]["p_optimal"], devices[noise.IDEAL]["p_optimal"]
+    base = sweep["baseline"]["p_optimal"]
+    return here < base + 0.1 * (ideal - base)
 
 
-def device_section(sweep, device):
-    """Grover then QAOA on the chosen device, next to the ideal result."""
+def device_section(sweep, device, raw=None):
+    """GM-QAOA on the chosen device, next to the ideal result. raw: the unmitigated
+    result when sweep is the mitigated view."""
     label = noise.device_label(device)
-    gm, gr = sweep["circuits"]["GM-QAOA"], sweep["circuits"]["Grover"]
+    gm = sweep["circuits"]["GM-QAOA"]
     ideal_gm, here_gm = gm["devices"][noise.IDEAL], gm["devices"][device]
-    ideal_gr, here_gr = gr["devices"][noise.IDEAL], gr["devices"][device]
     base = sweep["baseline"]
     if erased(sweep, device):
-        st.error(f"**{label} erases the quantum result.** The chance of the shortest tour is "
-                 f"{pct(here_gm['p_optimal'])}, and random guessing gives "
-                 f"{pct(base['p_optimal'])}: the measurements are almost random bit patterns. "
-                 "This is why Grover-style algorithms need error-corrected quantum computers. "
-                 "The map ends with this noisy result.",
+        st.error(f"Noise erases the result: {pct(here_gm['p_optimal'])} chance of the "
+                 f"shortest tour; a random guess gives {pct(base['p_optimal'])}.",
                  icon=":material/warning:")
 
     def points(value, ideal):
         return f"{100 * (value - ideal):+.1f} points vs ideal"
 
     c1, c2, c3 = st.columns(3)
-    c1.metric("Grover: chance of a valid route", pct(here_gr["p_valid"]),
-              points(here_gr["p_valid"], ideal_gr["p_valid"]))
-    c2.metric("Grover then GM-QAOA: chance of the shortest tour", pct(here_gm["p_optimal"]),
+    if mitigation.POST_SELECTION in here_gm.get("methods", ()):
+        # after post-selection every measurement left is a valid route: show how many
+        # measurements were valid, i.e. kept
+        c1.metric("Measurements kept (valid routes)", pct(here_gm["kept"]),
+                  points(here_gm["kept"], ideal_gm["p_valid"]))
+    else:
+        c1.metric("GM-QAOA: chance of a valid route", pct(here_gm["p_valid"]),
+                  points(here_gm["p_valid"], ideal_gm["p_valid"]))
+    c2.metric("GM-QAOA: chance of the shortest tour", pct(here_gm["p_optimal"]),
               points(here_gm["p_optimal"], ideal_gm["p_optimal"]))
     gap = here_gm["top_km"] - ideal_gm["top_km"]
     if here_gm["tied"]:
@@ -836,32 +970,15 @@ def device_section(sweep, device):
                   delta_color="inverse" if abs(gap) > qaoa.TIE_KM else "off")
 
     st.image(tour_histogram(sweep, device))
-    if here_gm["tied"]:
-        st.info(f"**Why every {label} bar is the same tiny number:** noise makes the output "
-                "completely random, so every one of the bitstrings is equally likely. A tour is "
-                f"2 bitstrings (one per direction), so every tour gets "
-                f"{pct(here_gm['tour_prob'][0])}, and everything else, "
-                f"{here_gm['invalid_prob']:.2%}, is not a route at all. The noise has not made "
-                "the probabilities stay the same: it has erased the ideal result (blue).")
-    method = here_gm.get("method", gm["method"])
     errors = here_gm.get("expected_errors")
-    expect = "" if errors is None else f" (about {errors:,.2g} gate errors expected per run)"
-    if method == "simulated":
-        how = f"counted from {sweep['shots']:,} shots of a full noisy simulation{expect}"
-    elif method == "trajectories":
-        how = (f"from a full noisy simulation, gate by gate: the average of "
-               f"{sweep['trajectories']} noisy runs of the {gm['cost']['qubits']}-qubit circuit, "
-               f"each with its own random gate errors{expect}. With this many runs a number "
-               "can be off by a few percentage points")
-    else:
-        how = (f"estimated: probability = f × ideal + (1 − f) × random, where "
-               f"f = {here_gm['survival']:.2g} is the chance that no gate fails{expect}. "
-               "With this many errors the output is random, so it is not worth simulating "
-               "gate by gate")
-    st.caption(f"{label}: the circuit is compiled for FakeFez's 156 qubits and its native "
-               f"gates; the numbers are {how}. The QAOA angles are the ones trained without "
-               "noise. Each route keeps its length: noise only changes how often each one is "
-               "measured, so the most likely tour can change.")
+    if errors is not None:
+        st.caption(f"About {errors:,.0f} gate errors per run." if errors >= 10 else
+                   f"About {errors:.2g} gate errors per run.")
+    if raw is not None:
+        before = raw["circuits"]["GM-QAOA"]["devices"][device]["p_optimal"]
+        st.caption(f"Mitigation: {', '.join(here_gm['methods'])} · shortest tour "
+                   f"{pct(before)} → {pct(here_gm['p_optimal'])} · uses "
+                   f"{pct(here_gm['kept'])} of the measurements.")
 
 
 def main():
@@ -885,24 +1002,21 @@ def main():
                 search, go = st.columns([5, 1], vertical_alignment="center")
                 picked = search.multiselect(
                     f"Provinces to visit (start and end: {data.START})", options,
-                    default=st.session_state.get("chosen", ()), label_visibility="collapsed",
-                    placeholder=f"Search provinces to visit from {data.START}…")
+                    default=st.session_state.get("chosen", ())[:MAX_PROVINCES],
+                    max_selections=MAX_PROVINCES, label_visibility="collapsed",
+                    placeholder=f"Pick up to {MAX_PROVINCES} provinces to visit from "
+                                f"{data.START}…")
                 submitted = go.form_submit_button("Find routes", type="primary",
                                                   use_container_width=True)
         the_map = st.container()  # drawn last, under the search box
 
     if submitted:
         st.session_state.chosen = tuple(p for p in options if p in picked)  # one order per set
-    chosen = st.session_state.get("chosen", ())
+    chosen = st.session_state.get("chosen", ())[:MAX_PROVINCES]
     if not chosen:
         with panel:
             st.info("Search for the provinces to visit in the box on the map, then press "
                     "Find routes.")
-            st.caption(
-                f"Any number of provinces works. Brute force is animated up to "
-                f"{ANIMATE['brute_force']} provinces and runs up to {RUN['brute_force']}; "
-                f"Grover then QAOA runs up to {qaoa.MAX_K}. Nearest neighbour and 2-opt run "
-                "for any number.")
         with the_map:
             show(convert.empty_map("Cambodia", "The 25 province capitals. Every trip starts "
                                    f"and ends in {data.START} (black).",
@@ -912,58 +1026,54 @@ def main():
     k = len(chosen)
     runs_quantum = k <= qaoa.MAX_K
     if runs_quantum:  # first, so it runs while the classical results are computed
-        start_job("quantum", chosen, retry=submitted)
-        start_job("noise", chosen, retry=submitted)  # waits in line behind "quantum"
+        start_job("quantum", chosen, retry=submitted)  # the noise jobs wait behind it
     names = [data.START, *chosen]
     solved, legs = tours(CODE, chosen), road_legs(tuple(names))
     if runs_quantum:
         state, value = job_state("quantum", chosen)
         quantum = {"done": value, "failed": value}.get(state, COMPUTING)
-        noise_state, sweep = job_state("noise", chosen)
     else:
-        state, quantum, noise_state, sweep = None, None, None, None
+        state, quantum = None, None
 
     map_player = None
     with panel:
-        st.caption(f"{k} province{'s' if k != 1 else ''}: {', '.join(chosen)}. "
-                   "Lengths are road distances.")
+        st.caption(f"{', '.join(chosen)} · road distances")
         if method in ("Brute force", "Nearest neighbour", "2-opt"):
             name = next(n for n, row in ROUND_TRIPS.items() if row[0] == method)
             map_player = round_trip(name, solved[name], names, legs)
-        elif method == "Grover then QAOA":
-            st.subheader("Grover then QAOA")
-            device = pick_device()
-            device_badge(device)
+        elif method == "GM-QAOA":
+            st.subheader("GM-QAOA")
+            device, mitigate = pick_device()
+            device_badge(device, mitigate)
             if not runs_quantum:
-                st.info(f"Grover then QAOA would need {grover.total_qubits(k)} qubits, so it is "
-                        f"not run. Choose at most {qaoa.MAX_K} provinces to see it.")
+                st.info(f"GM-QAOA runs for up to {qaoa.MAX_K} provinces.")
             elif state == "done":
                 noisy = None
                 if device != noise.IDEAL:
                     label = noise.device_label(device)
                     st.subheader(f"On {label}")
+                    noise_state, shown = noise_result(chosen, [device], mitigate, submitted)
                     if noise_state == "done":
-                        device_section(sweep, device)
-                        noisy = (label, sweep["circuits"]["GM-QAOA"]["devices"][device])
-                        st.caption(f"The map shows the ideal circuit, then the noise of {label}: "
-                                   "play it to the end to see the noisy result.")
+                        raw = noise_result(chosen, [device], False)[1] if mitigate else None
+                        device_section(shown, device, raw)
+                        noisy = (device_name(shown, device),
+                                 shown["circuits"]["GM-QAOA"]["devices"][device])
+                        st.caption("Play the map to the end to see the noisy result.")
                     else:
                         if noise_state == "failed":
-                            st.error(f"The noise sweep failed ({type(sweep).__name__}: "
-                                     f"{sweep}). Press Find routes to try again.")
+                            st.error(f"The noise simulation failed ({type(shown).__name__}: "
+                                     f"{shown}). Press Find routes to try again.")
                         else:
-                            wait_for_job("noise", chosen)
-                        st.caption("The map shows the ideal simulator (no noise) until the "
-                                   "noise result is ready.")
+                            wait_for_job("noise", chosen, shown)
                 map_player = quantum_player(quantum, names, legs, noisy)
                 quantum_details(quantum, chosen)
             elif state == "failed":
-                st.error(f"Grover then QAOA failed ({type(quantum).__name__}: {quantum}). "
+                st.error(f"GM-QAOA failed ({type(quantum).__name__}: {quantum}). "
                          "Press Find routes to try again.")
             else:
                 wait_for_job("quantum", chosen)
         else:  # Compare
-            device = pick_device()
+            device, mitigate = pick_device()
             name, best = shortest_known(solved)
             if best:
                 title, how = ("Shortest round trip",
@@ -978,7 +1088,17 @@ def main():
             map_player = convert.best_route(title, how, best["best_route"], names,
                                             [["Route length", convert.km(best["best_cost_km"])]],
                                             legs)
-            compare_tab(chosen, solved, quantum, sweep if noise_state == "done" else None, device)
+            done = None
+            if runs_quantum and state == "done":
+                noise_state, value = noise_result(chosen, [noise.IDEAL, device, noise.FEZ],
+                                                  mitigate, submitted)
+                if noise_state == "done":
+                    done = value
+                elif noise_state == "running":
+                    wait_for_job("noise", chosen, value)
+                else:
+                    st.error(f"The noise simulation failed ({type(value).__name__}: {value}).")
+            compare_tab(chosen, solved, quantum, done, device)
 
     with the_map:
         show(map_player or convert.empty_map(method, "Nothing to draw for this method yet.",

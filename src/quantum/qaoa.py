@@ -263,7 +263,7 @@ def _optimise(algorithm, probabilities_of, distances, k, p, seed):
     frames = []
     for step, (value, probabilities, _) in enumerate(improvements, 1):
         numbers, prob = measure(probabilities, distances, k)
-        frame = grover._frame(f"QAOA improvement {step}/{len(improvements)} (p={p})", prob, k)
+        frame = grover._frame(f"Optimiser improvement {step}/{len(improvements)} (p={p})", prob, k)
         frames.append({**frame, "stage": "qaoa", "expected_cost": value, **numbers})
 
     lengths = route_lengths(distances, k)

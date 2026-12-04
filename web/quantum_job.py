@@ -51,19 +51,21 @@ def compute(chosen, layers, path):
     return out
 
 
-def compute_noise(chosen, layers, path, quantum_path):
-    """Run Grover and GM-QAOA on every device (noise.sweep).
+def compute_noise(chosen, layers, device, path, quantum_path):
+    """Run Grover and GM-QAOA on one device (noise.run_device).
 
     The QAOA angles are the best ones from the noiseless run; they are not trained
     again under noise. GM-QAOA's angles come from compute()'s saved result, which runs
-    first in the same worker; if it is missing, compute() runs here.
+    first in the same worker; if it is missing, compute() runs here. The compiled
+    circuits stay in this worker's memory (noise.context), so the next device of the
+    same trip only simulates.
     """
     table, k = _table(chosen)
     if quantum_path.exists():
         gm = pickle.loads(quantum_path.read_bytes())
     else:
         gm = compute(chosen, layers, quantum_path)
-    out = noise.sweep(table, k, layers, gm["angles"])
+    out = noise.run_device(noise.context(table, k, layers, gm["angles"]), device)
     out["tours"] = convert.tour_names(chosen)
     out["lengths"] = [qaoa.route_lengths(table, k)[o] for o in grover.unique_tours(k)]
     _save(out, path)

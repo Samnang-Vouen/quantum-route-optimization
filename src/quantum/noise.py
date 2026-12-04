@@ -7,10 +7,14 @@ rz, sx, x) and then run on these devices:
   depolarizing p after every sx, x and cz gate the qubits it touched become random
                  with probability p. rz stays noiseless: on IBM hardware it is a frame
                  change, not a pulse. p = 1 makes every gate fully random.
+  two-qubit p    the same, but only after cz gates; one-qubit gates are perfect. Device
+                 key (TWO_QUBIT, p). Real chips' errors come mostly from two-qubit gates.
   FakeFez        the chip's own noise model: measured gate errors, T1/T2 relaxation and
                  readout errors
   FakeFez / 10,  the same chip with every gate and readout error divided by 10 or 100
-  FakeFez / 100  and T1/T2 10 or 100 times longer: a better chip of the future
+  FakeFez / 100  and T1/T2 10 or 100 times longer: a better chip of the future. Their
+                 gate errors are simulated as depolarizing noise of the same fidelity
+                 (see _depolarized).
 
 Three methods, and every device's result says which one it used:
 
@@ -39,11 +43,11 @@ from time import perf_counter
 import numpy as np
 from qiskit import ClassicalRegister, QuantumCircuit, transpile
 from qiskit.providers import QubitProperties
-from qiskit.quantum_info import Statevector
+from qiskit.quantum_info import Statevector, process_fidelity
 from qiskit_aer import AerSimulator
 from qiskit_aer.noise import NoiseModel, depolarizing_error
 
-from src.quantum import grover, qaoa
+from src.quantum import grover, mitigation, qaoa
 
 # depolarizing p; p = 0 is "ideal". Today's best chips are near 0.001; the smaller
 # values stand for future chips, and are where 3 provinces still show a result.
@@ -59,6 +63,8 @@ CIRCUITS = ("Grover", "GM-QAOA")
 IDEAL, FEZ = "ideal", "FakeFez"  # device keys next to the p values
 FEZ_SCALE = {FEZ: 1.0, "FakeFez/10": 0.1, "FakeFez/100": 0.01}  # error-rate multiplier
 FEZ_DEVICES = tuple(FEZ_SCALE)
+TWO_QUBIT = "cz"  # two-qubit gate noise: device key (TWO_QUBIT, p), p from LEVELS
+TWO_QUBIT_DEVICES = tuple((TWO_QUBIT, p) for p in LEVELS)
 
 
 # ---- devices ------------------------------------------------------------------
@@ -74,10 +80,26 @@ def fez_scale(device):
     return FEZ_SCALE.get(device) if isinstance(device, str) else None
 
 
+def two_qubit_p(device):
+    """p of a two-qubit gate noise device, or None for any other device."""
+    if isinstance(device, tuple) and len(device) == 2 and device[0] == TWO_QUBIT:
+        return device[1]
+    return None
+
+
 def depolarizing_model(p):
     """Depolarizing error p on every sx, x and cz gate; rz stays noiseless."""
     model = NoiseModel(basis_gates=["cz", "rz", "sx", "x"])
     model.add_all_qubit_quantum_error(depolarizing_error(p, 1), ["sx", "x"])
+    model.add_all_qubit_quantum_error(depolarizing_error(p, 2), ["cz"])
+    return model
+
+
+def two_qubit_model(p):
+    """Depolarizing error p on every cz gate only; one-qubit gates are perfect. On real
+    chips two-qubit gates are the main source of error (about 10 times worse than
+    one-qubit gates), so this isolates their effect."""
+    model = NoiseModel(basis_gates=["cz", "rz", "sx", "x"])
     model.add_all_qubit_quantum_error(depolarizing_error(p, 2), ["cz"])
     return model
 
@@ -98,10 +120,34 @@ def device_model(scale=1.0):
             q if q is None else QubitProperties(
                 t1=q.t1 and q.t1 / scale, t2=q.t2 and q.t2 / scale, frequency=q.frequency)
             for q in target.qubit_properties]
-    return NoiseModel.from_backend(backend)
+    model = NoiseModel.from_backend(backend)
+    return _depolarized(model) if scale != 1.0 else model
+
+
+def _depolarized(model):
+    """Replace every gate error by depolarizing noise of the same process fidelity
+    (the Pauli-twirled channel, as real experiments use). Readout errors are kept.
+
+    Only for the future chips (÷ 10, ÷ 100). There, merging each scaled gate error with
+    its much longer T1/T2 relaxation gives cz errors that Aer cannot simulate: it fails
+    with "QuantumError: Kraus is empty" on one thread and crashes the whole process on
+    several (the noise sweep for 3 provinces failed with BrokenProcessPool). The cause
+    is inside Aer's compiled code. Depolarizing noise keeps each gate's error rate and
+    only drops the direction of T1 decay, which at these error rates (about 1e-5 per
+    gate) does not change the result.
+    """
+    for gate, per_qubits in model._local_quantum_errors.items():  # no public way to edit
+        for qubits, error in per_qubits.items():
+            d2 = 4 ** error.num_qubits
+            infidelity = max(0.0, 1 - process_fidelity(error.to_quantumchannel()))
+            per_qubits[qubits] = depolarizing_error(
+                min(infidelity * d2 / (d2 - 1), 1.0), error.num_qubits)
+    return model
 
 
 def model_for(device):
+    if two_qubit_p(device) is not None:
+        return two_qubit_model(two_qubit_p(device))
     scale = fez_scale(device)
     return device_model(scale) if scale is not None else depolarizing_model(device)
 
@@ -120,7 +166,36 @@ def device_label(device):
         return "FakeFez (IBM Heron)"
     if fez_scale(device) is not None:
         return f"FakeFez, errors ÷ {1 / fez_scale(device):.0f}"
+    if two_qubit_p(device) is not None:
+        return f"Two-qubit gate noise p = {two_qubit_p(device):g}"
     return f"Depolarizing p = {device:g}"
+
+
+def noisier(device):
+    """The same kind of device with more noise, for zero-noise extrapolation: the next
+    p in LEVELS (about 3 times more), or FakeFez with 10 times larger errors. None
+    when the sweep has no noisier one."""
+    p2 = two_qubit_p(device)
+    if p2 is not None:
+        i = LEVELS.index(p2)
+        return (TWO_QUBIT, LEVELS[i + 1]) if i + 1 < len(LEVELS) else None
+    if fez_scale(device) is not None:
+        louder = {"FakeFez/100": "FakeFez/10", "FakeFez/10": FEZ}
+        return louder.get(device)
+    if device in LEVELS:
+        i = LEVELS.index(device)
+        return LEVELS[i + 1] if i + 1 < len(LEVELS) else None
+    return None
+
+
+def readout_errors(device, where):
+    """Each route qubit's chance of being read wrong (route qubit i is on physical
+    qubit where[i]), or None for devices without readout errors."""
+    scale = fez_scale(device)
+    if scale is None:
+        return None
+    measure = fake_fez().target["measure"]
+    return [scale * (measure[(q,)].error or 0.0) for q in where]
 
 
 # ---- compiling ----------------------------------------------------------------
@@ -142,6 +217,15 @@ def compile_for_device(circuit, n):
     for logical, physical in enumerate(where[:n]):
         compiled.measure(physical, result[logical])
     return compiled
+
+
+def measured_qubits(compiled, n):
+    """Physical qubit of route qubit i (classical bit i) in a compiled, measured circuit."""
+    where = [None] * n
+    for step in compiled.data:
+        if step.operation.name == "measure":
+            where[compiled.find_bit(step.clbits[0]).index] = compiled.find_bit(step.qubits[0]).index
+    return where
 
 
 def trajectory_circuit(circuit, n):
@@ -166,6 +250,10 @@ def survival(compiled, device, counts=None):
     between trajectories and the estimate)."""
     if device == IDEAL:
         return 1.0
+    p2 = two_qubit_p(device)
+    if p2 is not None:  # only the cz gates can fail
+        counts = counts or gate_counts(compiled)
+        return 0.0 if p2 >= 1 else exp(counts["two_qubit"] * log1p(-p2))
     scale = fez_scale(device)
     if scale is None:
         counts = counts or gate_counts(compiled)
@@ -254,7 +342,8 @@ def random_baseline(distances, k):
     lengths = qaoa.route_lengths(distances, k)
     best = min(lengths.values())
     optimal = sum(1 for km in lengths.values() if km - best <= qaoa.TIE_KM)
-    return {"p_valid": len(lengths) / 2 ** (k * k), "p_optimal": optimal / 2 ** (k * k)}
+    return {"p_valid": len(lengths) / 2 ** (k * k), "p_optimal": optimal / 2 ** (k * k),
+            "p_optimal_valid": optimal / len(lengths)}  # a random valid route
 
 
 # ---- the sweep ----------------------------------------------------------------
@@ -325,26 +414,29 @@ def _compiled_parts(parts):
     return cost, survive
 
 
-def sweep(distances, k, p, gm_angles, progress=None):
-    """Run every circuit on every device. Returns a plain dict (it is pickled):
+ALL_DEVICES = (*LEVELS, *TWO_QUBIT_DEVICES, *FEZ_DEVICES)
+_CONTEXTS = {}  # the compiled circuits of the last trip (see context)
 
-    {"levels", "baseline", "circuits": {name: {"method", "cost", "seconds",
-                                               "devices": {device: numbers}}}}
-    Devices are IDEAL, each p in LEVELS, and FEZ_DEVICES. Each device's numbers say
-    which "method" made them and the "expected_errors" per run. The circuit's
-    "method" is "simulated" (k = 2), "trajectories" (k = 3: the devices with few
-    enough errors; the others are estimated) or "estimated" (k = 4: the circuits are
-    too large to compile whole, so their gate counts come from compiled parts).
-    """
-    out = {"levels": list(LEVELS), "shots": SHOTS, "trajectories": TRAJECTORIES,
-           "baseline": random_baseline(distances, k),
-           "fez_error": fez_two_qubit_error(), "circuits": {}}
+
+def context(distances, k, p, gm_angles):
+    """Compile every circuit of one trip once, for run_device. Compiling the 3-province
+    circuits takes a while, and the web app's worker process asks for one device at a
+    time, so the last trip's circuits are kept in memory."""
+    key = (k, p, distances.to_numpy().tobytes(), np.asarray(gm_angles).tobytes())
+    if key not in _CONTEXTS:
+        _CONTEXTS.clear()  # one trip at a time: the circuits are large
+        _CONTEXTS[key] = _prepare(distances, k, p, gm_angles)
+    return _CONTEXTS[key]
+
+
+def _prepare(distances, k, p, gm_angles):
     n, total = k * k, grover.total_qubits(k)
     whole = total <= FULL_COMPILE_MAX_QUBITS and k <= qaoa.MATRIX_MAX_K
     pairs = circuits(distances, k, p, gm_angles) if whole else dict.fromkeys(CIRCUITS)
+    ctx = {"k": k, "n": n, "distances": distances,
+           "baseline": random_baseline(distances, k), "circuits": {}}
     for name, pair in pairs.items():
-        began = perf_counter()
-        traj = None
+        c = {"traj": None, "where": None, "compiled": None}
         if whole:
             device_circuit, ideal_circuit = pair
             compiled = compile_for_device(device_circuit, n)
@@ -354,9 +446,11 @@ def sweep(distances, k, p, gm_angles, progress=None):
             if (device_circuit.num_qubits <= SIMULATE_MAX_QUBITS
                     and cost["two_qubit"] <= SIMULATE_MAX_TWO_QUBIT):
                 method = "simulated"
+                c.update(compiled=compiled, where=measured_qubits(compiled, n))
             elif device_circuit.num_qubits <= TRAJECTORY_MAX_QUBITS:
                 method = "trajectories"
-                traj = trajectory_circuit(device_circuit, n)
+                c["traj"] = trajectory_circuit(device_circuit, n)
+                c["where"] = c["traj"][1]
             else:
                 method = "estimated"
 
@@ -368,23 +462,120 @@ def sweep(distances, k, p, gm_angles, progress=None):
             cost.update(qubits=total, counted="compiled parts")
             ideal = (np.abs(grover.grover_state(k)) ** 2 if name == "Grover" else
                      qaoa.gm_qaoa_probabilities(gm_angles, p, distances, k))
+        c.update(method=method, cost=cost, ideal=ideal, survive=survive)
+        ctx["circuits"][name] = c
+    return ctx
+
+
+def run_device(ctx, device):
+    """Run every circuit of a trip (from context) on one device. Returns a plain dict
+    (it is pickled), shaped like sweep's but with only IDEAL and this device:
+
+    {"levels", "baseline", "circuits": {name: {"method", "cost", "where", "ideal",
+                                               "devices": {device: numbers}}}}
+    Each noisy device's numbers also hold its "probabilities" (every bitstring), for
+    mitigated(), and say which "method" made them and the "expected_errors" per run.
+    """
+    k, n, distances = ctx["k"], ctx["n"], ctx["distances"]
+    out = {"levels": list(LEVELS), "shots": SHOTS, "trajectories": TRAJECTORIES,
+           "baseline": ctx["baseline"], "fez_error": fez_two_qubit_error(), "circuits": {}}
+    for name, c in ctx["circuits"].items():
+        began, ideal = perf_counter(), c["ideal"]
         devices = {IDEAL: {**numbers(ideal, ideal, distances, k), "method": "exact",
                            "survival": 1.0, "expected_errors": 0.0}}
-        for device in (*LEVELS, *FEZ_DEVICES):
-            if progress:
-                progress(f"{name}: {device_label(device)}")
-            f = survive(device)
+        if device != IDEAL:
+            f = c["survive"](device)
             errors = float("inf") if f <= 0 else -np.log(f)
-            if method == "simulated":
-                how, probabilities = "simulated", simulate(compiled, device, n)
-            elif method == "trajectories" and errors <= TRAJECTORY_MAX_ERRORS:
-                how, probabilities = "trajectories", simulate_trajectories(*traj, device)
+            if c["method"] == "simulated":
+                how, probabilities = "simulated", simulate(c["compiled"], device, n)
+            elif c["method"] == "trajectories" and errors <= TRAJECTORY_MAX_ERRORS:
+                how, probabilities = "trajectories", simulate_trajectories(*c["traj"], device)
             else:
                 how, probabilities = "estimated", f * ideal + (1 - f) / 2 ** n
             devices[device] = {**numbers(probabilities, ideal, distances, k), "survival": f,
-                               "method": how, "expected_errors": errors}
-        out["circuits"][name] = {"method": method, "cost": cost, "devices": devices,
+                               "method": how, "expected_errors": errors,
+                               "probabilities": probabilities,
+                               # read here, so mitigated() needs no Qiskit (the web page
+                               # must not import it: see qiskit_thread in web/app.py)
+                               "readout_errors": (readout_errors(device, c["where"])
+                                                  if how != "estimated" and c["where"]
+                                                  else None)}
+        out["circuits"][name] = {"method": c["method"], "cost": c["cost"],
+                                 "where": c["where"], "ideal": ideal, "devices": devices,
                                  "seconds": perf_counter() - began}
+    return out
+
+
+def merge(results):
+    """One result with the devices of several run_device results of the same trip."""
+    first = results[0]
+    out = {**first, "circuits": {name: {**c, "devices": dict(c["devices"])}
+                                 for name, c in first["circuits"].items()}}
+    for result in results[1:]:
+        for name, c in result["circuits"].items():
+            out["circuits"][name]["devices"].update(c["devices"])
+    return out
+
+
+def sweep(distances, k, p, gm_angles, progress=None):
+    """Run every circuit on every device (IDEAL, each p in LEVELS, TWO_QUBIT_DEVICES and
+    FEZ_DEVICES): merge() of run_device for each. "method" per circuit is "simulated"
+    (k = 2), "trajectories" (k = 3: the devices with few enough errors; the others are
+    estimated) or "estimated" (k = 4: the circuits are too large to compile whole, so
+    their gate counts come from compiled parts)."""
+    ctx = context(distances, k, p, gm_angles)
+    results = []
+    for device in ALL_DEVICES:
+        if progress:
+            progress(device_label(device))
+        results.append(run_device(ctx, device))
+    return merge(results)
+
+
+def mitigated(result, distances, k):
+    """The result with every noisy device's numbers replaced by its numbers after every
+    mitigation method that fits (see mitigation.py), with "methods" (which ones ran)
+    and "kept" (the fraction of measurements post-selection keeps). ZNE needs the
+    device's noisier() partner in the result too. After post-selection only valid
+    routes are left, so the random baseline becomes a random valid route.
+
+    With 1 or 2 provinces there is only one tour, so post-selection would turn every
+    device, even a fully random one, into 100% "shortest tour": it is not used then."""
+    base = result["baseline"]
+    post = len(grover.unique_tours(k)) > 1
+    out = {**result, "mitigated": True, "circuits": {},
+           "baseline": {**base, "p_optimal": base["p_optimal_valid"]} if post else base}
+    for name, c in result["circuits"].items():
+        devices = c["devices"]
+
+        def corrected(device):
+            here = devices[device]
+            errors = here.get("readout_errors")
+            if errors is None:  # no readout errors, or none applied (the estimate)
+                return here["probabilities"], False
+            return mitigation.readout_correction(here["probabilities"], errors), True
+
+        new = {}
+        for device, here in devices.items():
+            if device == IDEAL or "probabilities" not in here:
+                new[device] = here
+                continue
+            probabilities, readout = corrected(device)
+            methods = [mitigation.READOUT] if readout else []
+            errors, louder = here["expected_errors"], noisier(device)
+            if (louder in devices and 0 < errors < float("inf")
+                    and errors < devices[louder]["expected_errors"] < float("inf")):
+                probabilities = mitigation.zne(probabilities, errors, corrected(louder)[0],
+                                               devices[louder]["expected_errors"])
+                methods.append(mitigation.ZNE)
+            kept = 1.0
+            if name == "GM-QAOA" and post:
+                probabilities, kept = mitigation.post_select(probabilities, k)
+                methods.append(mitigation.POST_SELECTION)
+            new[device] = {**numbers(probabilities, c["ideal"], distances, k),
+                           "survival": here["survival"], "method": here["method"],
+                           "expected_errors": errors, "methods": methods, "kept": kept}
+        out["circuits"][name] = {**c, "devices": new}
     return out
 
 
@@ -402,8 +593,7 @@ if __name__ == "__main__":
                    progress=lambda text: print(" ", text, flush=True))
     print("random guessing:", result["baseline"])
     for name, c in result["circuits"].items():
-        print(f"\n{name} ({c['method']}, {c['cost']['two_qubit']:,} two-qubit gates, "
-              f"{c['seconds']:.0f} s)")
+        print(f"\n{name} ({c['method']}, {c['cost']['two_qubit']:,} two-qubit gates)")
         for device, v in c["devices"].items():
             print(f"  {device_label(device):26s} P(valid) {v['p_valid']:6.1%}  "
                   f"P(optimal) {v['p_optimal']:6.1%}  top {v['top_km']:.0f} km  "

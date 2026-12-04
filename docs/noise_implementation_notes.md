@@ -294,7 +294,7 @@ saves the rows (circuit, noise level, the numbers above) to a file, for example
 
 - [grover.md §5](grover.md#5-hardware-cost) and [qaoa.md §8](qaoa.md#8-hardware-cost):
   replace the "to be completed" placeholders with the FakeFez sizes and noise results.
-- [grover_qaoa_connection.md §9](grover_qaoa_connection.md#9-what-the-connection-costs):
+- [grover_qaoa_connection.md §9](grover_qaoa_connection.md#8-what-the-connection-costs):
   replace the "≈ 140,000 two-qubit gates" estimate with the measured number.
 - A new `docs/noise.md` in the same style as the other docs: what the noise model is, the
   sweep, the charts, the results, and why.

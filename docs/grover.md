@@ -10,6 +10,13 @@ probability towards the *shortest* route.
 Grover does **not** look at distances. Its only job is to remove bitstrings that
 are not routes at all.
 
+**Grover is a part of GM-QAOA, not a separate algorithm in this project.** On its own it
+does not solve the round-trip problem, because it ignores distances. GM-QAOA uses it
+twice: to prepare its starting state, and inside every mixer
+([grover_qaoa_connection.md](grover_qaoa_connection.md)). The web app therefore shows
+only GM-QAOA as the quantum algorithm, with Grover as its stage 1, and compares only
+GM-QAOA with the classical algorithms ([compare.md](compare.md)).
+
 Every example in this document uses **k = 3** (three provinces to visit, nine
 route qubits plus six helper qubits), and every number comes from running the code. The circuit images are
 drawn from the code by [`make_grover_images.py`](make_grover_images.py); run
