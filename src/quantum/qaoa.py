@@ -256,9 +256,13 @@ def _optimise(algorithm, probabilities_of, distances, k, p, seed):
 
     rng = np.random.default_rng(seed)
     low, high = np.log(GAMMA_RANGE[0]), np.log(GAMMA_RANGE[1])
-    starts = [run_start(np.concatenate([rng.uniform(low, high, p), rng.uniform(0, pi, p)]))
-              for _ in range(STARTS)]
-    improvements = min(starts, key=lambda found: found[-1][0])
+    improvements = None
+    for _ in range(STARTS):
+        # Keep only the best start, so the other starts' saved probability vectors can
+        # be freed as we go. The strict < keeps the first minimum, like min().
+        found = run_start(np.concatenate([rng.uniform(low, high, p), rng.uniform(0, pi, p)]))
+        if improvements is None or found[-1][0] < improvements[-1][0]:
+            improvements = found
 
     frames = []
     for step, (value, probabilities, _) in enumerate(improvements, 1):
@@ -296,16 +300,24 @@ def state_simulator(distances, k, p):
     - the mixer is I - (1 - exp(-i*beta)) |psi0><psi0| (§3.2 of docs/qaoa.md), which
       only needs |psi0> again.
     This gives the same probabilities as the circuit (checked against it for k <= 3).
+    The work buffers are reused between calls, and the returned array is new on every
+    call, so callers that keep it (the optimiser does) are safe.
     """
     psi0 = grover.grover_state(k)
     phase = qubo_values(distances, k)
+    psi = np.empty_like(psi0)  # working state, overwritten on every call
+    mixer = np.empty_like(psi0)  # the mixer's additive term
 
     def probabilities_of(angles):
-        psi = psi0.copy()
+        np.copyto(psi, psi0)
         for gamma, beta in zip(angles[:p], angles[p:]):
-            psi = psi * np.exp(-1j * gamma * phase)  # cost layer
-            psi = psi + (np.exp(-1j * beta) - 1) * np.vdot(psi0, psi) * psi0  # mixer
-        return np.abs(psi) ** 2
+            np.multiply(psi, np.exp(-1j * gamma * phase), out=psi)  # cost layer
+            scale = (np.exp(-1j * beta) - 1) * np.vdot(psi0, psi)
+            np.multiply(psi0, scale, out=mixer)
+            np.add(psi, mixer, out=psi)  # mixer
+        probabilities = np.empty(psi0.size)
+        np.abs(psi, out=probabilities)
+        return np.square(probabilities, out=probabilities)
 
     return probabilities_of
 

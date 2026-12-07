@@ -13,6 +13,7 @@ enough. The oracle never lists the routes: its size grows like k^3, not like k!.
 
 Run ``python -m src.quantum.grover`` to print the circuit cost.
 """
+from functools import lru_cache
 from itertools import permutations
 from math import factorial, floor, pi, sqrt
 
@@ -99,11 +100,14 @@ def validity_oracle(k):
     return qc
 
 
+@lru_cache(maxsize=8)
 def valid_mask(k):
     """Return a boolean array over the 2^(k*k) bitstrings: True for valid routes.
 
     The same rule as the oracle (every row and column holds exactly one 1), for the
-    fast matrix simulation; it does not list the routes either.
+    fast matrix simulation; it does not list the routes either. Cached per k: it is
+    called many times by the k = 4 path and the noise sweep, and no caller modifies the
+    array it returns.
     """
     n = k * k
     x = np.arange(2 ** n)
